@@ -213,6 +213,53 @@ def test_split_report_by_h1_drops_title_with_long_preface_body():
     assert [section["title"] for section in sections] == ["1. 行业概况", "2. 竞争格局"]
 
 
+def test_split_report_by_h1_drops_title_before_h1_toc_with_intro():
+    """总标题 + 导语 + ``# 目录`` + 编号章节：目录不能遮住"下一章已带编号"的信号。
+
+    此前 ``_looks_like_report_title`` 只看紧随其后的第一个标题，``# 目录`` 不是编号
+    章节，于是总标题被保留成第 1 章，后面章节的 index 整体右移一位，图表任务按
+    章节索引取资料时错位到下一章。
+    """
+    report = (
+        "# 2025年行业观察\n\n"
+        "本报告基于公开数据与访谈记录整理，覆盖行业概况、竞争格局与趋势判断。\n\n"
+        "# 目录\n\n"
+        "1. 行业概况 .............. 3\n"
+        "2. 竞争格局 .............. 7\n\n"
+        "# 1. 行业概况\n\n正文一\n\n"
+        "# 2. 竞争格局\n\n正文二\n"
+    )
+    sections = FigurePlaceholderGenerator._split_report_by_h1(report)
+
+    assert [section["title"] for section in sections] == ["1. 行业概况", "2. 竞争格局"]
+    assert [section["index"] for section in sections] == [1, 2]
+    assert [section["content"] for section in sections] == ["正文一", "正文二"]
+
+
+def test_split_report_by_h1_drops_title_before_unnumbered_chapters():
+    """总标题 + 导语 + ``# 摘要`` 前言 + 无编号章节：紧跟前言即判为总标题。"""
+    report = (
+        "# 2025年行业观察\n\n"
+        "导语一段。\n\n"
+        "# 摘要\n\n本报告给出三点判断。\n\n"
+        "# 行业概况\n\n正文一\n\n"
+        "# 竞争格局\n\n正文二\n"
+    )
+    sections = FigurePlaceholderGenerator._split_report_by_h1(report)
+
+    assert [section["title"] for section in sections] == ["行业概况", "竞争格局"]
+    assert [section["index"] for section in sections] == [1, 2]
+
+
+def test_split_report_by_h1_keeps_first_chapter_before_excluded_tail():
+    """首个 H1 后只剩 ``# 结论`` 这类会被排除的小节时，仍按正文首章保留。"""
+    report = "# Background\n\nOrders grew by 20%.\n\n# 结论\n\n结论内容\n"
+    sections = FigurePlaceholderGenerator._split_report_by_h1(report)
+
+    assert [section["title"] for section in sections] == ["Background"]
+    assert sections[0]["content"] == "Orders grew by 20%."
+
+
 def test_split_report_by_h1_ignores_indented_fence_as_code_block():
     """缩进 4 格（或 tab）的围栏是缩进代码块，不能当围栏开关把后面的章节吞掉。"""
     report = (

@@ -49,6 +49,11 @@ _EXCLUDED_TITLES = frozenset(
         "references",
     }
 )
+# 紧跟总标题出现的前言小节标题。报告链路里"标题 → 目录 → 摘要 → 子报告"的顺序固定，
+# 所以 ``目录`` / ``摘要`` 直接跟在某个 H1 后面，这个 H1 就只能是整篇报告的总标题。
+_PREFACE_TITLES = frozenset(
+    {"目录", "table of contents", "contents", "摘要", "abstract"}
+)
 
 
 # 目录行：标题 + 点线/省略号引导符 + 页码
@@ -111,8 +116,13 @@ def _has_chapter_links(body: str) -> bool:
     return len(_TOC_LINK_RE.findall(outside)) >= 2
 
 
+def _normalize_title(title: str) -> str:
+    """标题归一化：折叠空白、去首尾、忽略大小写，用于和排除/前言标题集合比较。"""
+    return re.sub(r"\s+", " ", title or "").strip().casefold()
+
+
 def _looks_like_report_title(
-    block: Dict[str, str], following_titles: List[str]
+    block: Dict[str, str], following_blocks: List[Dict[str, str]]
 ) -> bool:
     """判断首个 H1 是不是整篇报告的总标题。
 
@@ -121,15 +131,18 @@ def _looks_like_report_title(
 
     * 正文为空、是目录/摘要这类前言、或正文里已经成组出现章节锚点链接 → 总标题；
     * 正文自带 ``<a id="chapter-N">`` 章节锚点 → 真实章节，即使下一章带编号；
-    * 紧随其后的 H1 已经是带编号的章节（``1.`` / ``第一章``）→ 编号从那一章开始，
-      当前位置只能是总标题，**与导语长短无关**。此前用"正文不超过 200 字"兜底，
-      一段长导语就让总标题被当成正文首章，后面的章节整体后移一章，图表任务按
-      章节索引取资料时错位到下一章、最后一章还会因索引越界直接失败；
-    * 以上结构标记都没有（如 ``# Background`` 只有一句正文、后面接 ``# Outlook``）
-      → 按正文首章保留，丢掉它等于整章内容蒸发。
+    * 紧随其后的 H1 就是 ``目录`` / ``摘要`` 这类前言小节 → 总标题，这些小节只会
+      挂在总标题下面，与后续章节有没有编号无关；
+    * 跳过 ``_EXCLUDED_TITLES`` 里的标题后，紧随其后的正文 H1 已是带编号的章节
+      （``1.`` / ``第一章``）→ 编号从那一章开始，当前位置只能是总标题，**与导语
+      长短无关**。此前用"正文不超过 200 字"兜底，一段长导语就让总标题被当成正文
+      首章，后面的章节整体后移一章，图表任务按章节索引取资料时错位到下一章、
+      最后一章还会因索引越界直接失败。这里必须跳过会在后面被排除的标题：否则
+      "总标题 + 导语 + H1 目录"里目录挡住了编号信号，总标题照样被当成第 1 章；
+    * 以上结构标记都没有（如 ``# Background`` 只有一句正文、后面接 ``# Outlook``，
+      或后面只剩 ``# 结论`` 这类被排除的收尾小节）→ 按正文首章保留，丢掉它等于
+      整章内容蒸发。
     """
-    if not following_titles:
-        return False
     body = (block.get("content") or "").strip()
     # 生成器给正文一级章节打的锚点优先于"下一章带编号"的推断：单凭下一章的
     # 编号丢弃当前章，会把 ``# Background`` 这类无编号首章吃掉，后面的章节
@@ -140,7 +153,18 @@ def _looks_like_report_title(
         return True
     if _CHAPTER_TITLE_RE.match(block.get("title") or ""):
         return False
-    return bool(_CHAPTER_TITLE_RE.match(following_titles[0]))
+    # 只按"过滤后仍会单独成章"的标题判断编号：目录/摘要被 ``_EXCLUDED_TITLES``
+    # 过滤掉、不产生独立章节，用它们看下一章是否带编号只会得到假信号。
+    body_titles = [
+        other.get("title") or ""
+        for other in following_blocks
+        if _normalize_title(other.get("title") or "") not in _EXCLUDED_TITLES
+    ]
+    if not body_titles:
+        return False
+    if _normalize_title(following_blocks[0].get("title") or "") in _PREFACE_TITLES:
+        return True
+    return bool(_CHAPTER_TITLE_RE.match(body_titles[0]))
 
 
 def _close_length_suffix_max(
@@ -350,15 +374,14 @@ class FigurePlaceholderGenerator:
 
         report_sections = []
         for position, section in enumerate(blocks):
-            normalized_title = re.sub(r"\s+", " ", section["title"]).strip().casefold()
+            normalized_title = _normalize_title(section["title"])
             if normalized_title in _EXCLUDED_TITLES:
                 continue
             # 首个 H1 要不要当总标题丢掉，按结构信号判断（见
             # _looks_like_report_title）：后面紧跟的是带编号的章节、或该块正文
             # 是目录/摘要前言时才算总标题；否则按正文首章保留，不能整章丢失。
-            if position == 0 and _looks_like_report_title(
-                section, [block["title"] for block in blocks[1:]]
-            ):
+            # 传入完整后续块而不是标题列表：判定需要跳过目录/摘要这类标题。
+            if position == 0 and _looks_like_report_title(section, blocks[1:]):
                 continue
             report_sections.append(section)
 
