@@ -71,6 +71,7 @@ from server.schemas.knowledge_base import (
     TaskProgressRequest,
     TaskProgressResponse,
     TaskProgressItem,
+    validate_kb_path_segment,
 )
 from server.schemas.common import ResponseModel
 from server.local_retrieval.models.knowledge_base_document import DocumentStatus
@@ -134,9 +135,12 @@ class OBSDocumentManager:
     @classmethod
     def local_path(cls, space_id: str, kb_id: str, file_name: str) -> Path:
         """生成本地文件存储路径。"""
-        storage_path = cls.backend_dir / "data" / "knowledge_base" / space_id / kb_id
-        storage_path.mkdir(parents=True, exist_ok=True)
-        return storage_path / file_name
+        file_name = _validate_upload_document_id(file_name)
+        storage_path = _get_storage_path(space_id, kb_id)
+        file_path = storage_path / file_name
+        # 拼上文件名后再确认一次，覆盖符号链接和盘符相对路径
+        file_path.resolve().relative_to(storage_path)
+        return file_path
 
     async def delete_document(self, object_name: str):
         """删除对象存储中的文档对象。"""
@@ -712,26 +716,34 @@ async def knowledge_base_delete(req: KnowledgeBaseGet) -> ResponseModel:
     )
 
     # 4. 删除本地知识库文件
-    kb_storage_path = _get_storage_path(req.space_id, req.kb_id)
     try:
-        if kb_storage_path.exists():
-            # 删除整个知识库目录及其所有内容
-            import shutil
-
-            shutil.rmtree(kb_storage_path)
-            logger.info(
-                f"[KB_DELETE] Local knowledge base directory deleted - Path: {kb_storage_path}"
-            )
-        else:
-            logger.warning(
-                f"[KB_DELETE] Local knowledge base directory not found - Path: {kb_storage_path}"
-            )
-    except Exception as e:
-        # 知识库记录已删除，但本地文件删除失败，记录错误但返回成功
-        logger.error(
-            f"[KB_DELETE] Failed to delete local knowledge base directory - Path: {kb_storage_path}, Error: {str(e)}",
-            exc_info=True,
+        kb_storage_path = _resolve_kb_storage_path(req.space_id, req.kb_id)
+    except ValueError as e:
+        # 数据库记录已删除；历史记录中的 space_id/kb_id 可能不合法，此时不触碰本地目录
+        logger.warning(
+            f"[KB_DELETE] Skip local directory cleanup for unsafe storage path - "
+            f"Space ID: {req.space_id!r}, KB ID: {req.kb_id!r}, Error: {str(e)}"
         )
+    else:
+        try:
+            if kb_storage_path.exists():
+                # 删除整个知识库目录及其所有内容
+                import shutil
+
+                shutil.rmtree(kb_storage_path)
+                logger.info(
+                    f"[KB_DELETE] Local knowledge base directory deleted - Path: {kb_storage_path}"
+                )
+            else:
+                logger.warning(
+                    f"[KB_DELETE] Local knowledge base directory not found - Path: {kb_storage_path}"
+                )
+        except Exception as e:
+            # 知识库记录已删除，但本地文件删除失败，记录错误但返回成功
+            logger.error(
+                f"[KB_DELETE] Failed to delete local knowledge base directory - Path: {kb_storage_path}, Error: {str(e)}",
+                exc_info=True,
+            )
 
     # 5. 删除 Milvus 向量索引（循环删除每个文档的索引）
     try:
@@ -838,11 +850,35 @@ def knowledge_base_update(req: KnowledgeBaseUpdateRequest) -> ResponseModel:
     )
 
 
-def _get_storage_path(space_id: str, kb_id: str) -> Path:
-    """获取知识库文件存储路径"""
-    # 获取后端目录的绝对路径
+def _knowledge_base_root() -> Path:
+    """知识库文件根目录（<backend>/data/knowledge_base）的绝对路径"""
     backend_dir = Path(__file__).resolve().parent.parent.parent.parent.parent
-    storage_path = backend_dir / "data" / "knowledge_base" / space_id / kb_id
+    return backend_dir / "data" / "knowledge_base"
+
+
+def _resolve_kb_storage_path(space_id: str, kb_id: str) -> Path:
+    """解析知识库文件存储路径，并确保其位于 data/knowledge_base 内
+
+    space_id / kb_id 必须是合法的单段目录名；解析后的真实路径（含符号链接）
+    逃出存储根目录时抛出 ValueError。
+    """
+    validate_kb_path_segment(space_id)
+    validate_kb_path_segment(kb_id)
+    root = _knowledge_base_root().resolve()
+    storage_path = (root / space_id / kb_id).resolve()
+    try:
+        storage_path.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(
+            f"Knowledge base storage path escapes knowledge base root {root}: "
+            f"{space_id!r}/{kb_id!r}"
+        ) from exc
+    return storage_path
+
+
+def _get_storage_path(space_id: str, kb_id: str) -> Path:
+    """获取知识库文件存储路径，目录不存在时创建"""
+    storage_path = _resolve_kb_storage_path(space_id, kb_id)
     storage_path.mkdir(parents=True, exist_ok=True)
     return storage_path
 
@@ -1868,6 +1904,20 @@ async def document_upload(
     logger.info(
         f"[DOC_UPLOAD] Uploading documents - KB ID: {kb_id}, Files: {len(files)}"
     )
+
+    # 上传接口的 space_id / kb_id 来自表单字段并会拼入本地存储路径，先校验
+    try:
+        validate_kb_path_segment(space_id)
+        validate_kb_path_segment(kb_id)
+    except ValueError as e:
+        logger.warning(
+            f"[DOC_UPLOAD] Rejected unsafe space_id/kb_id - Space ID: {space_id!r}, "
+            f"KB ID: {kb_id!r}, Error: {str(e)}"
+        )
+        return ResponseModel(
+            code=status.HTTP_400_BAD_REQUEST,
+            message=f"Invalid space_id or kb_id: {str(e)}",
+        )
 
     # 1. 验证知识库是否存在
     kb_get = KnowledgeBaseGet(space_id=space_id, kb_id=kb_id)

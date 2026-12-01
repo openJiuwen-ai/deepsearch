@@ -3,7 +3,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
 import logging
 import json
-from typing import List, Optional
+from typing import Annotated, List, Optional
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, status, UploadFile, File, Form
@@ -21,6 +21,7 @@ from server.schemas.knowledge_base import (
     DocumentStatusRequest,
     DocumentUpdateRequest,
     DocumentUploadBatchResponse,
+    KbId,
     KnowledgeBaseCreate,
     KnowledgeBaseGet,
     KnowledgeBaseListRequest,
@@ -29,6 +30,7 @@ from server.schemas.knowledge_base import (
     KnowledgeBaseSearchRequest,
     KnowledgeBaseSearchResponse,
     KnowledgeBaseUpdateRequest,
+    SpaceId,
     TaskProgressRequest,
     TaskProgressResponse,
 )
@@ -142,9 +144,9 @@ async def knowledge_base_update(
 
 @knowledge_base_router.post("/upload", response_model=ResponseModel[DocumentUploadBatchResponse])
 async def knowledge_base_upload_documents(
+        space_id: Annotated[SpaceId, Form(description="空间ID")],
+        kb_id: Annotated[KbId, Form(description="知识库ID")],
         files: List[UploadFile] = File(..., description="要上传的文件列表（支持多文件）"),
-        space_id: str = Form(..., description="空间ID"),
-        kb_id: str = Form(..., description="知识库ID"),
         metadata: Optional[str] = Form(None, description="文档元数据（JSON字符串，可选）"),
 ):
     """
