@@ -237,14 +237,11 @@ def test_obs_local_path_rejects_unsafe_segments(knowledge_base_root, tmp_path, u
     assert not knowledge_base_root.exists()
 
 
-def test_resolve_upload_file_path_rejects_trailing_space_or_dot(knowledge_base_root):
-    kb_dir = knowledge_base_root / "space-1" / "kb-1"
-    kb_dir.mkdir(parents=True)
-
-    # 无扩展名的文件，磁盘上的文件名就是 doc_id 本身
+def test_local_path_rejects_trailing_space_or_dot_document_id(knowledge_base_root):
+    # 走公开的 local_path：无扩展名时文件名就是 doc_id，校验与上传路径一致
     for unsafe_doc_id in TRAILING_DOT_OR_SPACE_IDENTIFIERS:
         with pytest.raises(ValueError, match="Invalid document identifier"):
-            kb_manager._resolve_upload_file_path(kb_dir, unsafe_doc_id, "")
+            kb_manager.OBSDocumentManager.local_path("space-1", "kb-1", unsafe_doc_id)
 
 
 @pytest.mark.asyncio
