@@ -226,3 +226,34 @@ async def test_action_pool_flush_snapshot_supports_concurrent_waiters(
     assert snapshots[-1]["completed"][0]["id"] == sampled[0].id
     assert snapshots[-1]["completed"][0]["has_result"] is True
     assert pool._snapshot_task is None
+
+
+def test_depth_penalty_never_produces_negative_score(base_action) -> None:
+    pool = ActionPool()
+    deep = base_action.model_copy(
+        update={
+            "id": "deep-13",
+            "state": base_action.state.model_copy(update={"depth": 13}),
+        }
+    )
+
+    assert pool._get_score(deep) >= 0.0
+
+
+def test_sample_all_deep_actions_does_not_starve(base_action) -> None:
+    pool = ActionPool()
+    deep_actions = [
+        base_action.model_copy(
+            update={
+                "id": f"deep-{index}",
+                "state": base_action.state.model_copy(update={"depth": 12}),
+            }
+        )
+        for index in range(3)
+    ]
+    pool.add(deep_actions)
+
+    sampled = pool.sample(2)
+
+    assert len(sampled) == 2
+    assert all(action.state.depth == 12 for action in sampled)
