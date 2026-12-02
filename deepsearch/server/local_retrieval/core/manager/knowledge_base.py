@@ -741,7 +741,8 @@ async def knowledge_base_delete(req: KnowledgeBaseGet) -> ResponseModel:
         except Exception as e:
             # 知识库记录已删除，但本地文件删除失败，记录错误但返回成功
             logger.error(
-                f"[KB_DELETE] Failed to delete local knowledge base directory - Path: {kb_storage_path}, Error: {str(e)}",
+                f"[KB_DELETE] Failed to delete local knowledge base directory - "
+                f"Path: {kb_storage_path}, Error: {str(e)}",
                 exc_info=True,
             )
 
