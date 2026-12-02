@@ -260,6 +260,34 @@ def test_split_report_by_h1_keeps_first_chapter_before_excluded_tail():
     assert sections[0]["content"] == "Orders grew by 20%."
 
 
+def test_split_report_by_h1_keeps_first_chapter_with_conclusion_subsection():
+    """首章正文里的 ``## 结论`` / ``## 参考文献`` 小节不是前言，不能导致整章被丢。"""
+    report = (
+        "# Background\n\n"
+        "Orders grew by 20%.\n\n"
+        "## 结论\n\n"
+        "结论小节内容\n\n"
+        "## 参考文献\n\n"
+        "[1] 某报告\n\n"
+        "# Outlook\n\n"
+        "展望内容\n"
+    )
+    sections = FigurePlaceholderGenerator._split_report_by_h1(report)
+
+    assert [section["title"] for section in sections] == ["Background", "Outlook"]
+    assert [section["index"] for section in sections] == [1, 2]
+    assert "结论小节内容" in sections[0]["content"]
+
+
+def test_split_report_by_h1_still_drops_title_with_abstract_subsection():
+    """但 ``## 摘要`` 这类真正的前言小节仍应判定为总标题。"""
+    report = "# 2025 行业观察\n\n## 摘要\n\n本文回顾了 2025 年。\n\n# 1. 背景\n\n正文\n"
+    sections = FigurePlaceholderGenerator._split_report_by_h1(report)
+
+    assert [section["title"] for section in sections] == ["1. 背景"]
+    assert [section["index"] for section in sections] == [1]
+
+
 def test_split_report_by_h1_ignores_indented_fence_as_code_block():
     """缩进 4 格（或 tab）的围栏是缩进代码块，不能当围栏开关把后面的章节吞掉。"""
     report = (

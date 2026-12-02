@@ -59,9 +59,11 @@ _PREFACE_TITLES = frozenset(
 # 目录行：标题 + 点线/省略号引导符 + 页码
 _TOC_LINE_RE = re.compile(r"^.{1,80}?(?:\.{3,}|…{2,}|·{3,})\s*\d{1,4}\s*$")
 # 前言小节标题：目录 / 摘要 / Table of Contents ...
+# 只取 _PREFACE_TITLES：``结论`` / ``参考文献`` 虽然也在 _EXCLUDED_TITLES 里，
+# 但它们常作为正文首章内的小节出现，算进前言会把整章当成总标题丢掉。
 _PREFACE_HEADING_RE = re.compile(
     r"^#{1,6}\s*(?:"
-    + "|".join(re.escape(title) for title in sorted(_EXCLUDED_TITLES))
+    + "|".join(re.escape(title) for title in sorted(_PREFACE_TITLES))
     + r")\s*$",
     re.IGNORECASE,
 )
