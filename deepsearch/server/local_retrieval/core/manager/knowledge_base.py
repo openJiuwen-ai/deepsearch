@@ -893,6 +893,8 @@ def _validate_upload_document_id(doc_id: str) -> str:
         or "\\" in doc_id
         or "\x00" in doc_id
         or Path(doc_id).is_absolute()
+        # Windows 会忽略文件名结尾的空格和点，"doc." / "doc " 会与 "doc" 落到同一文件
+        or doc_id.rstrip(" .") != doc_id
     )
     if is_invalid_document_id:
         raise ValueError("Invalid document identifier")

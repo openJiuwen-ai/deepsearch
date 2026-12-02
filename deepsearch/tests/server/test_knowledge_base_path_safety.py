@@ -32,6 +32,10 @@ from server.schemas.knowledge_base import (
     validate_kb_path_segment,
 )
 
+# Windows 会忽略目录名结尾的空格和点："foo." / "foo " 与 "foo" 落到同一目录，
+# ".. " / ". " / "..." 会落到上级目录
+TRAILING_DOT_OR_SPACE_IDENTIFIERS = ["foo.", "foo ", ".. ", ". ", "...", "foo. "]
+
 UNSAFE_IDENTIFIERS = [
     "..",
     ".",
@@ -42,6 +46,7 @@ UNSAFE_IDENTIFIERS = [
     r"C:\outside",
     r"\\server\share",
     "space\x00id",
+    *TRAILING_DOT_OR_SPACE_IDENTIFIERS,
 ]
 
 SAFE_IDENTIFIERS = ["space-1", "space_1", "kb.1", ".hidden", "a..b", "空间1"]
@@ -56,6 +61,7 @@ UNSAFE_RELATIVE_IDENTIFIERS = [
     "C:",
     r"C:\outside",
     r"\\server\share",
+    *TRAILING_DOT_OR_SPACE_IDENTIFIERS,
 ]
 
 _EMBED_MODEL_CONFIG = EmbedModelConfig(
@@ -151,6 +157,13 @@ def test_validate_kb_path_segment_keeps_plain_identifiers(identifier):
     assert validate_kb_path_segment(identifier) == identifier
 
 
+@pytest.mark.parametrize("identifier", TRAILING_DOT_OR_SPACE_IDENTIFIERS)
+def test_validate_kb_path_segment_rejects_trailing_space_or_dot(identifier):
+    # 原值直接拒绝，而不是悄悄改成 rstrip 后的名字
+    with pytest.raises(ValueError, match="空格或点结尾"):
+        validate_kb_path_segment(identifier)
+
+
 @pytest.mark.parametrize("identifier", UNSAFE_IDENTIFIERS)
 def test_kb_request_models_reject_unsafe_space_id_and_kb_id(identifier):
     for model_class, kwargs in _request_kwargs(identifier):
@@ -214,11 +227,24 @@ def test_obs_local_path_rejects_unsafe_segments(knowledge_base_root, tmp_path, u
         r"..\doc-1.txt",
         "doc\x00.txt",
         str(tmp_path / "outside"),
+        ".. ",
+        "doc-1.",
+        "doc-1 ",
     ]:
         with pytest.raises(ValueError):
             kb_manager.OBSDocumentManager.local_path("space-1", "kb-1", unsafe_file_name)
 
     assert not knowledge_base_root.exists()
+
+
+def test_resolve_upload_file_path_rejects_trailing_space_or_dot(knowledge_base_root):
+    kb_dir = knowledge_base_root / "space-1" / "kb-1"
+    kb_dir.mkdir(parents=True)
+
+    # 无扩展名的文件，磁盘上的文件名就是 doc_id 本身
+    for unsafe_doc_id in TRAILING_DOT_OR_SPACE_IDENTIFIERS:
+        with pytest.raises(ValueError, match="Invalid document identifier"):
+            kb_manager._resolve_upload_file_path(kb_dir, unsafe_doc_id, "")
 
 
 @pytest.mark.asyncio

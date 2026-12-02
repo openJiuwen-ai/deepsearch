@@ -61,14 +61,22 @@ def validate_kb_path_segment(value: str) -> str:
     """验证会拼入文件路径的标识符（space_id / kb_id）
 
     拒绝目录引用（. / ..）、路径分隔符、控制字符和 Windows 盘符，
+    以及以空格或点结尾的名字（Windows 会忽略目录名结尾的空格和点，
+    "foo."、"foo " 会与 foo 落到同一目录，".. "、"..." 会落到上级目录），
     保证标识符只能是存储根目录下的单个目录名。
     """
+    # 只对副本 rstrip，带尾部空格/点的原值直接拒绝，不改写成去掉后的名字；
+    # "."、".."、".. "、". "、"..." 去尾后与原值不同，也在此一并拒绝
+    trimmed = value.rstrip(" .")
     if (
-        value in {".", ".."}
+        trimmed != value
+        or not trimmed
         or INVALID_PATH_SEGMENT_CHARS.search(value)
         or PureWindowsPath(value).drive
     ):
-        raise ValueError("不能包含路径分隔符或控制字符，也不能是绝对路径、盘符或 . / ..")
+        raise ValueError(
+            "不能包含路径分隔符或控制字符，也不能是绝对路径、盘符或 . / ..，且不能以空格或点结尾"
+        )
 
     return value
 
