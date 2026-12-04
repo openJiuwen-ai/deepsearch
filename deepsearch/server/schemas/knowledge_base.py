@@ -68,12 +68,13 @@ def validate_kb_path_segment(value: str) -> str:
     # 只对副本 rstrip，带尾部空格/点的原值直接拒绝，不改写成去掉后的名字；
     # "."、".."、".. "、". "、"..." 去尾后与原值不同，也在此一并拒绝
     trimmed = value.rstrip(" .")
-    if (
+    is_invalid_path_segment = (
         trimmed != value
         or not trimmed
         or INVALID_PATH_SEGMENT_CHARS.search(value)
         or PureWindowsPath(value).drive
-    ):
+    )
+    if is_invalid_path_segment:
         raise ValueError(
             "不能包含路径分隔符或控制字符，也不能是绝对路径、盘符或 . / ..，且不能以空格或点结尾"
         )
