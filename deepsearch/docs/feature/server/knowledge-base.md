@@ -21,7 +21,9 @@
 - 知识库 config 会持久化 embedding 配置、LLM 配置和调用方扩展 config。
 - 搜索和列表接口仅返回知识库元数据、状态和图增强信息；不会返回模型凭据或完整 config。
 - 删除知识库会删除数据库记录、本地目录，并尽力删除 Milvus 中的 chunks/triples 索引。
-- 上传时 `metadata.doc_list` 中的文档 ID 必须是非路径标识符；包含绝对路径、目录遍历或路径分隔符的请求会返回 400，文件始终保留在对应知识库的存储目录内。
+- 上传时 `metadata.doc_list` 中的文档 ID 必须是非路径标识符；包含绝对路径、目录遍历、路径分隔符，或以空格或点结尾的请求会返回 400，文件始终保留在对应知识库的存储目录内。
+- 请求中的 `space_id` 和 `kb_id` 必须是单段目录名：不能是 `.` 或 `..`，不能包含 `/`、`\` 或控制字符，不能是绝对路径或 Windows 盘符，也不能以空格或点结尾；不合法时返回 422。
+- 上传接口的 `space_id`、`kb_id` 表单字段同样校验。
 
 ## 关键代码路径
 
@@ -58,12 +60,15 @@
 - 列表接口在数据库查询失败时返回空列表和 200，以保证前端列表页稳定。
 - OBS 在 Redis checkpointer 模式下属于共享文件前提；配置缺失时文档上传返回 503。
 - 上传请求包含不安全的文档 ID 时返回 400，不会创建文件或执行文档同步删除。
+- manager 解析存储目录时再次校验 `space_id`/`kb_id`，并要求解析后的真实路径（含符号链接）位于 `data/knowledge_base` 内，否则抛出 `ValueError`，不会创建目录。
+- 删除知识库遇到校验加入前入库的不合法记录时，数据库记录照常删除，本地目录清理会被跳过并记录告警。
 - 当前知识库模块缺少集中测试文件，修改时应优先补充 server 侧测试。
 - 持久化的模型配置仅供 server 内部运行时读取，不能直接序列化到知识库搜索或列表响应。
 
 ## 测试与验证
 
 - `PYTHONDONTWRITEBYTECODE=1 uv run python -m compileall -q server/local_retrieval server/routers/knowledge_base.py`
+- 修改 `space_id`/`kb_id` 校验或存储路径解析时，补充运行 `uv run pytest tests/server/test_knowledge_base_path_safety.py`。
 - 修改 DeepSearch 使用知识库配置时，补充运行 `uv run pytest tests/server/test_agent_manager.py`。
 - 修改 native retriever 契约时，补充运行 `uv run pytest tests/algorithm/search_tools/retrieval/test_knowledge_base_retriever.py`。
 
