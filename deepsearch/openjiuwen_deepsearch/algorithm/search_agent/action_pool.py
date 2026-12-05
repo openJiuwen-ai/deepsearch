@@ -67,7 +67,8 @@ class ActionPool:
         depth = action.state.depth
         if self.config.depth_weight:
             if depth > DEPTH_PENALTY_THRESHOLD:
-                score *= (MAX_STATE_DEPTH - depth) / DEPTH_PENALTY_DENOMINATOR
+                penalty = (MAX_STATE_DEPTH - depth) / DEPTH_PENALTY_DENOMINATOR
+                score *= max(0.0, penalty)
             if depth < SHALLOW_DEPTH_THRESHOLD:
                 score += SHALLOW_DEPTH_BONUS
         return score
@@ -299,8 +300,9 @@ class ActionPool:
             if not self._pool:
                 continue
 
-            # Base scores from cache.
-            action_scores = [self._get_score(a) for a in self._pool]
+            # Base scores from cache; clamp to a non-negative weight so a deep
+            # branch can never produce a negative sampling weight.
+            action_scores = [max(0.0, self._get_score(a)) for a in self._pool]
 
             # Pool-relative adjustment: down-weight over-represented states.
             if self.config.promote_unique_states:
@@ -315,6 +317,19 @@ class ActionPool:
 
             total = sum(action_scores)
             if total <= 0:
+                # Every action is at the depth cap (weight 0). Fall back to a
+                # depth-aware pick so the soft cap is preserved: shallower
+                # actions are preferred, but deep actions still have a chance.
+                fallback_weights = [
+                    max(1, MAX_STATE_DEPTH - a.state.depth + 1)
+                    for a in self._pool
+                ]
+                sample_idx = random.choices(
+                    range(len(self._pool)),
+                    weights=fallback_weights,
+                    k=1,
+                )[0]
+                sampled_actions.append(self._pool.pop(sample_idx))
                 continue
             normal_action_scores = [score / total for score in action_scores]
             sample_idx = random.choices(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 import threading
 from collections import deque
 from pathlib import Path
@@ -226,3 +227,76 @@ async def test_action_pool_flush_snapshot_supports_concurrent_waiters(
     assert snapshots[-1]["completed"][0]["id"] == sampled[0].id
     assert snapshots[-1]["completed"][0]["has_result"] is True
     assert pool._snapshot_task is None
+
+
+def test_depth_penalty_never_produces_negative_score(base_action) -> None:
+    pool = ActionPool()
+    deep = base_action.model_copy(
+        update={
+            "id": "deep-13",
+            "state": base_action.state.model_copy(update={"depth": 13}),
+        }
+    )
+
+    assert pool._get_score(deep) >= 0.0
+
+
+def test_sample_all_deep_actions_does_not_starve(base_action) -> None:
+    pool = ActionPool()
+    deep_actions = [
+        base_action.model_copy(
+            update={
+                "id": f"deep-{index}",
+                "state": base_action.state.model_copy(update={"depth": 12}),
+            }
+        )
+        for index in range(3)
+    ]
+    pool.add(deep_actions)
+
+    sampled = pool.sample(2)
+
+    assert len(sampled) == 2
+    assert all(action.state.depth == 12 for action in sampled)
+
+
+def test_sample_zero_weight_fallback_prefers_shallow_actions(base_action, monkeypatch: pytest.MonkeyPatch) -> None:
+    """When all base scores are non-positive the fallback still respects the depth soft cap."""
+    pool = ActionPool()
+    captured_weights = []
+
+    def capture_choices(population, weights=None, *, k=1, **_):
+        if weights is not None:
+            captured_weights.append(list(weights))
+        return [population[0]] * k
+
+    monkeypatch.setattr(random, "choices", capture_choices)
+
+    def zero_score_action(action_id: str, depth: int) -> Action:
+        return base_action.model_copy(
+            update={
+                "id": action_id,
+                "proposal": base_action.proposal.model_copy(update={"score": 0.0}),
+                "state": base_action.state.model_copy(
+                    update={
+                        "depth": depth,
+                        "state": [
+                            base_action.state.state[0].model_copy(
+                                update={"candidate_strength": 0.0}
+                            )
+                        ],
+                    }
+                ),
+            }
+        )
+
+    shallow = zero_score_action("shallow", 2)
+    deep = zero_score_action("deep", 12)
+    pool.add([shallow, deep])
+
+    sampled = pool.sample(1)
+
+    assert len(sampled) == 1
+    assert captured_weights, "zero-weight fallback should have used random.choices"
+    # The shallow action should receive the larger fallback weight.
+    assert captured_weights[-1][0] > captured_weights[-1][1]
