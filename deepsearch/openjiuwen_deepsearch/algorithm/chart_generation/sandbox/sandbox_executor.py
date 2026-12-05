@@ -373,10 +373,12 @@ if _font_path and os.path.isfile(_font_path):
         _read_dirs.append(_font_dir)
 
 def _safe_open(file, mode="r", *a, **kw):
-    _abs = os.path.abspath(str(file))
+    _abs = os.path.realpath(os.path.abspath(str(file)))
+    _real_write_dirs = [os.path.realpath(d) for d in _write_dirs]
+    _real_read_dirs = [os.path.realpath(d) for d in _read_dirs]
     # 写入限制：只允许写入工作目录和临时目录
     if any(m in mode for m in ("w", "a", "x", "+")):
-        if not any(_abs == d or _abs.startswith(d + os.sep) for d in _write_dirs):
+        if not any(_abs == d or _abs.startswith(d + os.sep) for d in _real_write_dirs):
             raise PermissionError(
                 f"Writing to '{file}' is not allowed. "
                 f"Sandbox writes restricted to: {_write_dirs}"
@@ -386,7 +388,7 @@ def _safe_open(file, mode="r", *a, **kw):
     elif mode in ("r", "rb", "rt") or "r" in mode:
         # 允许读取不存在的文件（后续操作会自然报错）
         # 但禁止读取敏感路径下的文件
-        if not any(_abs == d or _abs.startswith(d + os.sep) for d in _read_dirs):
+        if not any(_abs == d or _abs.startswith(d + os.sep) for d in _real_read_dirs):
             # 检查是否是系统配置文件等高敏感路径
             _high_risk_paths = [
                 "/etc", "/root", "/home", "/var/log", "/var/lib",
@@ -406,6 +408,8 @@ def _safe_open(file, mode="r", *a, **kw):
     return _orig_open(file, mode, *a, **kw)
 
 builtins.open = _safe_open
+import io as _io
+_io.open = _safe_open
 
 # ── Dangerous os functions ──────────────────────────────────────
 for _fn_name in (
@@ -414,6 +418,11 @@ for _fn_name in (
     "execv", "execve", "execvp", "execvpe",
     "spawnl", "spawnle", "spawnlp", "spawnlpe",
     "spawnv", "spawnve", "spawnvp", "spawnvpe",
+    "posix_spawn", "posix_spawnp",
+    "fork", "forkpty", "openpty",
+    "open", "fdopen",
+    "remove", "unlink", "rmdir", "rename", "replace",
+    "chmod", "chown", "lchown", "symlink", "link",
     "kill", "killpg",
 ):
     if hasattr(_os, _fn_name):
