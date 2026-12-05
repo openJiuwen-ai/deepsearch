@@ -318,8 +318,17 @@ class ActionPool:
             total = sum(action_scores)
             if total <= 0:
                 # Every action is at the depth cap (weight 0). Fall back to a
-                # uniform pick so a deep pool cannot starve the sampler.
-                sample_idx = random.randrange(len(self._pool))
+                # depth-aware pick so the soft cap is preserved: shallower
+                # actions are preferred, but deep actions still have a chance.
+                fallback_weights = [
+                    max(1, MAX_STATE_DEPTH - a.state.depth + 1)
+                    for a in self._pool
+                ]
+                sample_idx = random.choices(
+                    range(len(self._pool)),
+                    weights=fallback_weights,
+                    k=1,
+                )[0]
                 sampled_actions.append(self._pool.pop(sample_idx))
                 continue
             normal_action_scores = [score / total for score in action_scores]
