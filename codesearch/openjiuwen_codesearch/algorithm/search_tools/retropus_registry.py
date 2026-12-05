@@ -439,12 +439,27 @@ class RetrievalTools(GraphExpandTools):
             + tree
         )
 
+    def _resolve_repo_path(self, rel: str) -> Optional[Path]:
+        """Resolve ``rel`` inside ``self.repo_dir`` and reject traversal or symlink escape."""
+        if not rel:
+            return None
+        candidate = Path(rel)
+        if candidate.is_absolute() or ".." in candidate.parts:
+            return None
+        try:
+            root = self.repo_dir.resolve()
+            resolved = (root / candidate).resolve()
+            resolved.relative_to(root)
+        except (OSError, ValueError):
+            return None
+        return resolved
+
     def _file_line_count(self, rel: str) -> Optional[int]:
         """Cached line count for a repo-relative path, or ``None`` if unreadable."""
         if rel in self._line_count_cache:
             return self._line_count_cache[rel]
-        abs_path = self.repo_dir / rel
-        if not abs_path.is_file():
+        abs_path = self._resolve_repo_path(rel)
+        if abs_path is None or not abs_path.is_file():
             return None
         try:
             with abs_path.open("r", encoding="utf-8", errors="replace") as f:
@@ -457,7 +472,9 @@ class RetrievalTools(GraphExpandTools):
     def read_file(self, path: str, start_line: int, end_line: int) -> str:
         """Return numbered source lines for ``path`` in ``[start_line, end_line]``."""
         rel = normalize_rel_path(path)
-        abs_path = self.repo_dir / rel
+        abs_path = self._resolve_repo_path(rel)
+        if abs_path is None:
+            return f"File path rejected (outside repository): {rel}"
         if not abs_path.is_file():
             return f"File not found: {rel}"
 
@@ -494,7 +511,9 @@ class RetrievalTools(GraphExpandTools):
         if not rel:
             return "add_context ignored: empty file path."
 
-        abs_path = self.repo_dir / rel
+        abs_path = self._resolve_repo_path(rel)
+        if abs_path is None:
+            return f"add_context ignored: '{rel}' is outside the repository root."
         if not abs_path.is_file():
             return f"add_context ignored: '{rel}' does not exist at this commit."
 
