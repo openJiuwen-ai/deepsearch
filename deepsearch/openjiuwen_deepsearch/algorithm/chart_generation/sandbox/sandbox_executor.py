@@ -85,6 +85,8 @@ RESTRICTED_MODULES = frozenset(
     {
         # 命令执行相关
         "subprocess",
+        "posix",
+        "nt",
         "shutil",
         "ctypes",
         "pty",
@@ -372,11 +374,15 @@ if _font_path and os.path.isfile(_font_path):
     if _font_dir not in _read_dirs:
         _read_dirs.append(_font_dir)
 
+_real_write_dirs = [os.path.realpath(d) for d in _write_dirs]
+_real_read_dirs = [os.path.realpath(d) for d in _read_dirs]
+
+
 def _safe_open(file, mode="r", *a, **kw):
-    _abs = os.path.abspath(str(file))
+    _abs = os.path.realpath(os.path.abspath(str(file)))
     # 写入限制：只允许写入工作目录和临时目录
     if any(m in mode for m in ("w", "a", "x", "+")):
-        if not any(_abs == d or _abs.startswith(d + os.sep) for d in _write_dirs):
+        if not any(_abs == d or _abs.startswith(d + os.sep) for d in _real_write_dirs):
             raise PermissionError(
                 f"Writing to '{file}' is not allowed. "
                 f"Sandbox writes restricted to: {_write_dirs}"
@@ -386,7 +392,7 @@ def _safe_open(file, mode="r", *a, **kw):
     elif mode in ("r", "rb", "rt") or "r" in mode:
         # 允许读取不存在的文件（后续操作会自然报错）
         # 但禁止读取敏感路径下的文件
-        if not any(_abs == d or _abs.startswith(d + os.sep) for d in _read_dirs):
+        if not any(_abs == d or _abs.startswith(d + os.sep) for d in _real_read_dirs):
             # 检查是否是系统配置文件等高敏感路径
             _high_risk_paths = [
                 "/etc", "/root", "/home", "/var/log", "/var/lib",
@@ -406,20 +412,34 @@ def _safe_open(file, mode="r", *a, **kw):
     return _orig_open(file, mode, *a, **kw)
 
 builtins.open = _safe_open
+import io as _io
+_io.open = _safe_open
 
-# ── Dangerous os functions ──────────────────────────────────────
+# ── Dangerous os / posix / nt functions ─────────────────────────
+_os_targets = [_os]
+for _low_mod_name in ("posix", "nt"):
+    _low_mod = sys.modules.get(_low_mod_name)
+    if _low_mod is not None and _low_mod is not _os:
+        _os_targets.append(_low_mod)
+
 for _fn_name in (
     "system", "popen",
     "execl", "execle", "execlp", "execlpe",
     "execv", "execve", "execvp", "execvpe",
     "spawnl", "spawnle", "spawnlp", "spawnlpe",
     "spawnv", "spawnve", "spawnvp", "spawnvpe",
+    "posix_spawn", "posix_spawnp",
+    "fork", "forkpty", "openpty",
+    "open", "fdopen",
+    "remove", "unlink", "rmdir", "rename", "replace",
+    "chmod", "chown", "lchown", "symlink", "link",
     "kill", "killpg",
 ):
-    if hasattr(_os, _fn_name):
-        def _blocked(*a, _n=_fn_name, **kw):
-            raise PermissionError(f"os.{_n}() is not allowed in the sandbox.")
-        setattr(_os, _fn_name, _blocked)
+    for _target_mod in _os_targets:
+        if hasattr(_target_mod, _fn_name):
+            def _blocked(*a, _n=_fn_name, **kw):
+                raise PermissionError(f"os.{_n}() is not allowed in the sandbox.")
+            setattr(_target_mod, _fn_name, _blocked)
 
 # ════════════════════════════════════════════════════════════════
 # Phase 3: 构建 exec 命名空间并执行用户代码
