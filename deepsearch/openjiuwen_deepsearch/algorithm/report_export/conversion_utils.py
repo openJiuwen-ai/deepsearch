@@ -25,13 +25,15 @@ DOCX_IMAGE_CONTRAST = 1.28
 DOCX_IMAGE_SHARPNESS = 1.45
 DOCX_IMAGE_COLOR = 1.08
 SAFE_FILENAME_RE = re.compile(r"[^\w.-]+", re.UNICODE)
+# 编号标题最多允许 3 个空格缩进；\s 会把 tab 当缩进吃掉，导致「空格 + tab」
+# 这类已到第 4 列的缩进代码块被误提升为标题，因此这里只认空格。
 NUMBERED_HEADING_RE = re.compile(
-    r"^(?P<indent>\s{0,3})(?P<number>\d+(?:\.\d+)*)(?:\.\s+|\s+)(?P<title>.+?)\s*$"
+    r"^(?P<indent> {0,3})(?P<number>\d+(?:\.\d+)*)(?:\.\s+|\s+)(?P<title>.+?)\s*$"
 )
 # Markdown 代码围栏：``` 与 ~~~ 等价，允许最多 3 个空格缩进；
 # 闭合围栏的字符须与开启围栏一致且长度不短于开启围栏（CommonMark）。
-CODE_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(?P<fence>`{3,}|~{3,})")
-CODE_FENCE_CLOSE_RE = re.compile(r"^[ \t]{0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
+CODE_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})")
+CODE_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
 # ATX 标题最多允许 3 个空格缩进；4 个空格或 tab 开头的是缩进代码块，不是标题。
 ATX_HEADING_RE = re.compile(r"^ {0,3}(?P<hashes>#{1,6})[ \t]*(?P<title>.+?)[ \t]*$")
 LIST_ITEM_RE = re.compile(r"^\s{0,3}(?:[-*+]\s+|\d+\.\s+)")
@@ -1100,6 +1102,13 @@ def normalize_headings(content: str) -> str:
                 and len(closing.group("fence")) >= len(fence)
             ):
                 fence = ""
+            continue
+
+        # 行首 tab 或 4 个空格属于缩进代码块（CommonMark），既不是标题也不是
+        # 围栏。编号标题正则的 \s{0,3} 会吃掉 tab，若不在两个标题分支之前拦住，
+        # "\t1.0 …" 仍会被提升成标题并拆散代码块。
+        if line.startswith("\t") or line.startswith("    "):
+            out.append(line)
             continue
 
         opening = CODE_FENCE_OPEN_RE.match(line)

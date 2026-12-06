@@ -58,6 +58,52 @@ def test_normalize_headings_tilde_fence_ignores_backtick_lines() -> None:
     assert normalize_headings(source) == source
 
 
+def test_normalize_headings_preserves_indented_numbered_line() -> None:
+    """缩进代码块里的编号行不是标题，tab 与 4 空格缩进都不能被吃掉。"""
+    from openjiuwen_deepsearch.algorithm.report_export.conversion_utils import (
+        normalize_headings,
+    )
+
+    tab_source = "示例：\n\n\t1.0 版本启动参数\n\n正文。\n"
+    assert normalize_headings(tab_source) == tab_source
+
+    space_source = "示例：\n\n    1.0 版本启动参数\n\n正文。\n"
+    assert normalize_headings(space_source) == space_source
+
+
+def test_normalize_headings_preserves_space_then_tab_numbered_line() -> None:
+    """1–2 个空格后接 tab 已到第 4 列，属缩进代码块，编号行不能被提升。"""
+    from openjiuwen_deepsearch.algorithm.report_export.conversion_utils import (
+        normalize_headings,
+    )
+
+    one_space = "示例：\n\n \t1.0 版本启动参数\n\n正文。\n"
+    assert normalize_headings(one_space) == one_space
+
+    two_spaces = "示例：\n\n  \t1.0 版本启动参数\n\n正文。\n"
+    assert normalize_headings(two_spaces) == two_spaces
+
+
+def test_normalize_headings_still_normalizes_three_space_indented_heading() -> None:
+    """0–3 个空格缩进的 # 标题仍按 CommonMark 归一化，不被误判为代码块。"""
+    from openjiuwen_deepsearch.algorithm.report_export.conversion_utils import (
+        normalize_headings,
+    )
+
+    source = "示例：\n\n   #   标题\n\n正文。\n"
+    assert normalize_headings(source) == "示例：\n\n# 标题\n\n正文。\n"
+
+
+def test_normalize_headings_tab_indented_fence_is_indented_code() -> None:
+    """tab 缩进的 ``~~~`` 是缩进代码块，不开启围栏，后续 # 标题照常归一化。"""
+    from openjiuwen_deepsearch.algorithm.report_export.conversion_utils import (
+        normalize_headings,
+    )
+
+    source = "示例：\n\n\t~~~\n\n#   标题\n"
+    assert normalize_headings(source) == "示例：\n\n\t~~~\n\n# 标题\n"
+
+
 def test_normalize_headings_still_normalizes_heading_outside_code() -> None:
     """代码块之外的 # 标题仍按原逻辑归一化。"""
     from openjiuwen_deepsearch.algorithm.report_export.conversion_utils import (
