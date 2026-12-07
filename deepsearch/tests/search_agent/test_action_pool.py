@@ -300,7 +300,10 @@ def test_sample_zero_weight_fallback_prefers_shallow_actions(base_action, monkey
         )
 
     shallow = zero_score_action("shallow", 2)
-    deep = zero_score_action("deep", 12)
+    # Stay strictly below the soft cap: ``depth == MAX_STATE_DEPTH`` is retired
+    # by the fallback, so using 12 here would leave a single eligible action and
+    # there would be no second weight to compare against.
+    deep = zero_score_action("deep", MAX_STATE_DEPTH - 1)
     pool.add([shallow, deep])
 
     sampled = pool.sample(1)
