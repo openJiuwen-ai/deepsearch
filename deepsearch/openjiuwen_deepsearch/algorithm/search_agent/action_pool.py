@@ -304,27 +304,17 @@ class ActionPool:
             # branch can never produce a negative sampling weight.
             action_scores = [max(0.0, self._get_score(a)) for a in self._pool]
 
-            # Pool-relative adjustment: down-weight over-represented states.
-            if self.config.promote_unique_states:
-                unique_states: dict[str, int] = {}
-                for action_item in self._pool:
-                    h = self._state_hash(action_item)
-                    unique_states[h] = unique_states.get(h, 0) + 1
-                for j, action_item in enumerate(self._pool):
-                    h = self._state_hash(action_item)
-                    if unique_states[h] > MULTIPLE_STATES_DIVISOR_THRESHOLD:
-                        action_scores[j] /= unique_states[h]
-
-            total = sum(action_scores)
-            if total <= 0:
-                # Every action scored 0, which is the "depth cap reached" signal
-                # from ``_compute_base_score``.  The fallback must not resurrect
-                # those actions forever: if it kept handing them weight, the pool
-                # would never drain, so ``retry_count_on_empty_action_space`` and
-                # ACTION_POOL_DEPLETED could never fire and the search would just
-                # burn its exploration budget drilling down one dead branch.
-                # Actions at or past the soft cap are therefore excluded, which
-                # preserves the empty-sample signal for the caller.
+            # If every base score is zero (e.g. depth cap reached) we are in the
+            # zero-weight fallback path. Compute the fallback weights *before*
+            # applying the pool-relative uniqueness adjustment so that adjustment
+            # still applies, and respect ``self.config.depth_weight`` as asked
+            # in review.
+            if sum(action_scores) <= 0:
+                # The fallback must not resurrect capped actions forever: if it
+                # kept handing them weight, the pool would never drain, so
+                # ``retry_count_on_empty_action_space`` and ACTION_POOL_DEPLETED
+                # could never fire and the search would just burn its exploration
+                # budget drilling down one dead branch.
                 eligible = [
                     (idx, a) for idx, a in enumerate(self._pool)
                     if a.state.depth < MAX_STATE_DEPTH
@@ -337,43 +327,38 @@ class ActionPool:
                 if self.config.depth_weight:
                     # Shallower actions are likelier, but every eligible action
                     # keeps a non-zero weight so sampling does not starve.
-                    fallback_weights = [
-                        MAX_STATE_DEPTH - a.state.depth + 1 for _, a in eligible
+                    action_scores = [
+                        float(max(1, MAX_STATE_DEPTH - a.state.depth + 1))
+                        for _, a in eligible
                     ]
                 else:
                     # ``depth_weight=False`` means depth is not a preference at
                     # all, so the fallback must stay uniform.
-                    fallback_weights = [1 for _ in eligible]
-                if self.config.promote_unique_states:
-                    # The divisor applied above ran on all-zero scores, so it is
-                    # a no-op by construction; re-apply it to the fallback
-                    # weights, otherwise a duplicate state keeps full mass here.
-                    counts: dict[str, int] = {}
-                    for action_item in self._pool:
-                        h = self._state_hash(action_item)
-                        counts[h] = counts.get(h, 0) + 1
-                    scaled = []
-                    for j, (_idx, action_item) in enumerate(eligible):
-                        weight = fallback_weights[j]
-                        shared = counts[self._state_hash(action_item)]
-                        if shared > MULTIPLE_STATES_DIVISOR_THRESHOLD:
-                            weight /= shared
-                        # Keep every eligible action samplable; the divisor must
-                        # reorder, not starve.
-                        scaled.append(max(weight, 1e-9))
-                    fallback_weights = scaled
-                chosen = random.choices(
-                    range(len(eligible)),
-                    weights=fallback_weights,
-                    k=1,
-                )[0]
-                sampled_actions.append(self._pool.pop(eligible[chosen][0]))
-                continue
+                    action_scores = [1.0 for _ in eligible]
+            else:
+                eligible = list(enumerate(self._pool))
+
+            # Pool-relative adjustment: down-weight over-represented states.
+            if self.config.promote_unique_states:
+                unique_states: dict[str, int] = {}
+                for _, action_item in eligible:
+                    h = self._state_hash(action_item)
+                    unique_states[h] = unique_states.get(h, 0) + 1
+                for j, (_, action_item) in enumerate(eligible):
+                    h = self._state_hash(action_item)
+                    if unique_states[h] > MULTIPLE_STATES_DIVISOR_THRESHOLD:
+                        action_scores[j] /= unique_states[h]
+
+            total = sum(action_scores)
+            if total <= 0:
+                # Defensive: fallback weights are positive by construction and
+                # the uniqueness adjustment only shrinks them.
+                break
             normal_action_scores = [score / total for score in action_scores]
             sample_idx = random.choices(
-                range(len(self._pool)),
+                range(len(eligible)),
                 weights=normal_action_scores,
                 k=1,
             )[0]
-            sampled_actions.append(self._pool.pop(sample_idx))
+            sampled_actions.append(self._pool.pop(eligible[sample_idx][0]))
         return immediate + sampled_actions

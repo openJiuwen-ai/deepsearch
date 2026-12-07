@@ -516,9 +516,10 @@ def test_zero_weight_fallback_still_deduplicates_unique_states(
     weights = captured[-1]
     repeated_weight = weights[0]
     distinct_weight = weights[-1]
-    # The divisor applied to the all-zero scores is a no-op, so the fallback has
-    # to re-apply it.  With three actions sharing a state hash and one unique,
-    # the shared ones must carry 1/3 of the unique action's weight.
+    # Fallback weights are computed before the uniqueness adjustment, so the
+    # adjustment is applied to the fallback weights just like the normal path.
+    # With three actions sharing a state hash and one unique, the shared ones
+    # must carry 1/3 of the unique action's weight.
     assert repeated_weight < distinct_weight, (
         f"promote_unique_states must down-weight duplicates: {weights}"
     )
