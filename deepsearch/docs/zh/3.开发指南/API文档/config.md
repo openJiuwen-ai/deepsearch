@@ -70,7 +70,7 @@ class openjiuwen_deepsearch.config.config.WebSearchEngineConfig()
 **内置引擎说明**：
 
 - `google` / `serper`：复用 GoogleSearchAPIWrapper。
-- `serpbase`：SerpBase Google 搜索适配，默认请求 `https://api.serpbase.dev/google/search`。
+- `serpbase`：SerpBase Google 搜索适配，默认请求 `https://api.serpbase.dev/google/search`。该接口没有结果条数参数，`max_web_search_results` 只在本地截断，服务端仍返回默认条数。
 - `tavily`：使用 TavilySearchAPIWrapper。
 - `xunfei`：使用讯飞搜索 Wrapper。
 - `petal`：使用小艺联网增强 Wrapper。
