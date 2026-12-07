@@ -54,7 +54,7 @@ class openjiuwen_deepsearch.config.config.WebSearchEngineConfig()
 **Built-in engine notes**
 
 - `google` / `serper`: routed to the Google/Serper wrapper.
-- `serpbase`: SerpBase Google Search wrapper, default endpoint `https://api.serpbase.dev/google/search`. This endpoint has no result-count parameter, so `max_web_search_results` only truncates locally; the server still returns the default number of hits.
+- `serpbase`: SerpBase Google Search wrapper, default endpoint `https://api.serpbase.dev/google/search`. This endpoint has no result-count parameter, so `max_web_search_results` only truncates locally; the server still returns the default number of hits. The client timeout is 60 seconds, above the server's 30-second return cap.
 - `tavily`: Tavily wrapper.
 - `xunfei`: iFlytek wrapper.
 - `petal`: Petal web augmentation wrapper.
