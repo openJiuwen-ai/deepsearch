@@ -840,16 +840,13 @@ try:
 except Exception:
     pass  # Windows 系统可能无法获取 home 目录，跳过
 # 添加 Python 标准库路径（允许 import 加载模块）
+# 注意：不把整个 sys.prefix 加入白名单 —— 那会把 Python 安装目录下的
+# bin/share/etc 等全部暴露给用户代码；标准库目录由 os.__file__ 精确覆盖，
+# 第三方库目录由下方 getsitepackages 覆盖。
 _stdlib_paths = []
 # os.__file__ 指向标准库目录
 if hasattr(os, '__file__') and os.__file__:
     _stdlib_paths.append(os.path.abspath(os.path.dirname(os.__file__)))
-# sys.prefix 指向 Python 安装目录（包含标准库）
-if hasattr(sys, 'prefix') and sys.prefix:
-    _stdlib_paths.append(os.path.abspath(sys.prefix))
-    _lib_dir = os.path.join(sys.prefix, 'lib')
-    if os.path.isdir(_lib_dir):
-        _stdlib_paths.append(os.path.abspath(_lib_dir))
 for _p in _stdlib_paths:
     if os.path.isdir(_p) and _p not in _read_dirs:
         _read_dirs.append(_p)
@@ -1063,6 +1060,40 @@ builtins.open = _make_opaque_callable(_safe_open)
 # pathlib.Path.open / Path.read_text / Path.write_text 都走 io.open，
 # 只包 builtins.open 会留下 os.open + io.open 两条绕过路径。
 io.open = _make_opaque_callable(_safe_open)
+
+# _io 是 io 的 C 实现模块，"import _io" 可直接取到未包装的 open；
+# io.FileIO / _io.FileIO 是 open() 的底层类，也是同一能力的等价入口。
+# 不一并打补丁，"import _io; _io.open('/etc/passwd')" 即可绕过读写白名单
+# （F-005：文件限制必须覆盖所有等价入口）。
+_orig_fileio = io.FileIO
+try:
+    import _io as _io_c_module
+except ImportError:
+    _io_c_module = None
+else:
+    _io_c_module.open = _make_opaque_callable(_safe_open)
+
+
+def _safe_fileio(file, mode="r", closefd=True, opener=None):
+    """FileIO 等价入口守卫：与 open / os.open 使用同一套读写白名单。"""
+    try:
+        if isinstance(file, int):
+            # 文件描述符不携带路径信息；其来源（os.open / FileIO）均已受控
+            return _orig_fileio(file, mode, closefd)
+        if opener is not None:
+            raise PermissionError("FileIO(opener=...) is not allowed in the sandbox.")
+        if any(m in mode for m in ("w", "a", "x", "+")):
+            _target = _check_write(file)
+        else:
+            _target = _check_read(file)
+        return _orig_fileio(_target, mode, closefd)
+    except BaseException as _exc:
+        raise _build_sanitized_exception(_exc) from None
+
+
+io.FileIO = _make_opaque_callable(_safe_fileio)
+if _io_c_module is not None:
+    _io_c_module.FileIO = _make_opaque_callable(_safe_fileio)
 
 _orig_os_open = _os.open
 _WRITE_FLAGS = (
