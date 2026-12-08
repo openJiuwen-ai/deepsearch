@@ -22,6 +22,9 @@ OUTSIDE_DIR = Path(__file__).resolve().parent
 _HAS_MPL = importlib.util.find_spec("matplotlib") is not None
 requires_matplotlib = pytest.mark.skipif(not _HAS_MPL, reason="matplotlib 未安装")
 
+_HAS_NUMPY = importlib.util.find_spec("numpy") is not None
+requires_numpy = pytest.mark.skipif(not _HAS_NUMPY, reason="numpy 未安装")
+
 
 @pytest.fixture(scope="module")
 def executor(tmp_path_factory):
@@ -196,18 +199,6 @@ def test_user_code_can_still_use_injected_modules(executor):
     assert "ok" in result["stdout"]
 
 
-def test_os_open_cannot_write_outside_workdir(executor):
-    # 用户代码已无法 import os（见 test_user_code_cannot_import_os_sys_io_main），
-    # 该用例验证等价的 pathlib 写入路径仍受工作目录白名单约束。
-    target = OUTSIDE_DIR / "_sandbox_denied_write.txt"
-    code = f"from pathlib import Path\nPath({_lit(target)}).write_text('x')\nprint('wrote')\n"
-    result = _run(executor, code)
-
-    assert result["error"] is True
-    assert "PermissionError" in result["stderr"]
-    assert not target.exists()
-
-
 def test_os_open_cannot_read_outside_allowlist(executor):
     target = Path(__file__).resolve()
     code = f"print(open({_lit(target)}).read(16))\n"
@@ -225,6 +216,110 @@ def test_pathlib_write_cannot_escape_workdir(executor):
     assert result["error"] is True
     assert "PermissionError" in result["stderr"]
     assert not target.exists()
+
+
+def test_open_bytes_path_preserves_filesystem_path_protocol(executor):
+    # 回归保护：_real() 用 os.getcwdb() 保留 bytes 路径，open(b'x','w') 必须
+    # 创建名为 x 的文件而不是字面 "b'x'"。builtins.open 仍暴露给用户代码，
+    # 若守卫未来改成 str 归一化，该用例必须失败而不是静默写错文件名。
+    code = (
+        "open(b'bytes_name_ok.txt', 'w').write('ok')\n"
+        "print(open('bytes_name_ok.txt').read(), os.path.exists('bytes_name_ok.txt'))\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "ok True" in result["stdout"]
+
+
+def test_user_code_cannot_import_c_level_backends(executor):
+    # 🔴检视修复：posix/nt/_socket/_posixsubprocess/_ctypes 是 os/socket/
+    # subprocess/ctypes 的 C 实现层，import posix 后 posix.system 即原生
+    # 系统调用，必须与 Python 层包装一并禁入。
+    for name in ("posix", "nt", "_socket", "_posixsubprocess", "_ctypes"):
+        code = f"import {name}\nprint('imported')\n"
+        result = _run(executor, code)
+        assert result["error"] is True, (name, result["stderr"])
+        assert "ImportError" in result["stderr"], (name, result["stderr"])
+        assert "imported" not in result["stdout"]
+
+
+def test_open_code_cannot_read_outside_allowlist(executor):
+    # 🔎检视修复：io.open_code / _io.open_code 是 open / io.FileIO 之外的
+    # 等价读取入口（F-005）。io 禁止用户直接 import，但真实 io 模块可经
+    # 后续导入模块的属性链拿到（如 gzip.io），守卫必须在该模块对象上生效。
+    target = Path(__file__).resolve()
+    code = (
+        "import gzip\n"
+        f"print(gzip.io.open_code({_lit(target)}).read(4))\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is True, result["stderr"]
+    assert "PermissionError" in result["stderr"], result["stderr"]
+
+
+def test_frame_introspection_denied(executor):
+    # 🛡检视修复：sys._getframe 返回的帧对象其 f_back 链可继续向外走到
+    # worker 引导帧（持有 _orig_open 等敏感全局），无法限制"拿到帧之后"
+    # 的回溯，因此帧访问对用户代码 fail-closed；即便经未清洗模块的
+    # __globals__ 拿到真实 sys（本用例即如此），真实 sys 上也是守卫版。
+    code = (
+        "import logging\n"
+        "sys2 = logging.Logger.__init__.__globals__.get('sys')\n"
+        "print('NO_SYS' if sys2 is None else 'HAVE_SYS')\n"
+        "try:\n"
+        "    sys2._getframe(0)\n"
+        "    print('FRAME_LEAK')\n"
+        "except PermissionError:\n"
+        "    print('FRAME_DENIED')\n"
+        "try:\n"
+        "    sys2._current_frames()\n"
+        "    print('FRAMES_LEAK')\n"
+        "except PermissionError:\n"
+        "    print('FRAMES_DENIED')\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "HAVE_SYS" in result["stdout"]
+    assert "FRAME_DENIED" in result["stdout"]
+    assert "FRAMES_DENIED" in result["stdout"]
+    assert "FRAME_LEAK" not in result["stdout"]
+    assert "FRAMES_LEAK" not in result["stdout"]
+
+
+def test_proxy_call_preserves_multi_arg_exception_semantics(executor):
+    # 🔎检视修复：C 代理转发重建"干净异常"时，多参数构造的异常类
+    # （UnicodeDecodeError 需 5 个构造参数）不得因重建 TypeError 逸出
+    # ctypes 回调退化为 SystemError，应保留类型名与信息。
+    code = (
+        "import json\n"
+        "try:\n"
+        "    json.loads(b'\\xff')\n"
+        "    print('NORAISE')\n"
+        "except Exception as e:\n"
+        "    print('EXC', type(e).__name__)\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "NORAISE" not in result["stdout"]
+    assert "EXC UnicodeDecodeError" in result["stdout"]
+
+
+@requires_numpy
+def test_module_proxy_depth_limit_returns_blocking_proxy(executor):
+    # 🔎检视修复：注入模块代理的子模块链超过两层后不得返回真实模块对象
+    # （__spec__/__loader__/__dict__ 会随深度泄漏），改返回全阻断代理。
+    code = (
+        "import numpy as np\n"
+        "try:\n"
+        "    np.testing._private.utils.assert_allclose\n"
+        "    print('REACHED')\n"
+        "except PermissionError:\n"
+        "    print('BLOCKED')\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "BLOCKED" in result["stdout"]
+    assert "REACHED" not in result["stdout"]
 
 
 def test_os_remove_cannot_touch_files_outside_workdir(executor):
@@ -537,8 +632,9 @@ def test_proxy_exception_frames_expose_no_sensitive_globals(executor):
 def test_pathlib_globals_expose_no_real_sys(executor):
     """bot#207690317：pathlib 不得成为返回真实 sys / os 的对象图通道。
 
-    Path.write_text.__globals__['sys'] 必须是 shim（帧回溯受边界守卫约束），
-    ['os'] 的 sys 引用同样不得是真实 sys 模块。
+    Path.write_text.__globals__['sys'] 必须是 shim 或守卫版本；无论经哪条
+    属性链拿到 sys，帧访问都 fail-closed（f_back 链可继续外溯到 worker
+    引导帧，任何放行条件都无法限制拿到帧之后的回溯）。
     """
     code = (
         "from pathlib import Path\n"
@@ -547,29 +643,33 @@ def test_pathlib_globals_expose_no_real_sys(executor):
         "o = g.get('os')\n"
         "print('refs', s is not None, o is not None)\n"
         "print('os-sys', o.sys is not None)\n"
-        "f = s._getframe(0)\n"
-        "print('own-frame-clean', '_orig_open' not in f.f_globals)\n"
+        "try:\n"
+        "    f = s._getframe(0)\n"
+        "    print('own-frame', '_orig_open' not in f.f_globals)\n"
+        "except PermissionError:\n"
+        "    print('own-frame-denied')\n"
         "try:\n"
         "    f2 = s._getframe(1)\n"
-        "    g2 = f2.f_globals\n"
-        "    print('WALKED-CLEAN', isinstance(g2, dict) and '_orig_open' not in g2)\n"
-        "except Exception as e:\n"
-        "    print('walk-blocked', type(e).__name__)\n"
+        "    print('WALKED', '_orig_open' not in f2.f_globals)\n"
+        "except PermissionError:\n"
+        "    print('walk-blocked')\n"
         "try:\n"
         "    f3 = o.sys._getframe(0)\n"
-        "    print('own2-clean', '_orig_open' not in f3.f_globals)\n"
-        "except Exception as e:\n"
-        "    print('own2-blocked', type(e).__name__)\n"
+        "    print('own2', '_orig_open' not in f3.f_globals)\n"
+        "except PermissionError:\n"
+        "    print('own2-blocked')\n"
     )
     result = _run(executor, code)
     assert result["error"] is False, result["stderr"]
     assert "refs True True" in result["stdout"]
     assert "os-sys True" in result["stdout"]
-    assert "own-frame-clean True" in result["stdout"]
-    # 帧回溯要么被守卫拒绝，要么返回的帧不含 worker 敏感全局：
-    # depth 1 是 exec 边界帧（用户命名空间本身），不视为泄漏
-    assert ("walk-blocked" in result["stdout"]) or ("WALKED-CLEAN True" in result["stdout"])
-    assert "own2-clean True" in result["stdout"]
+    # fail-closed：任何帧访问路径都必须被拒绝，不得出现拿到帧的成功分支
+    assert "own-frame-denied" in result["stdout"]
+    assert "walk-blocked" in result["stdout"]
+    assert "own2-blocked" in result["stdout"]
+    assert "WALKED" not in result["stdout"]
+    assert "own-frame " not in result["stdout"]
+    assert "own2 " not in result["stdout"]
     assert "_orig_open" not in result["stdout"]
 
 

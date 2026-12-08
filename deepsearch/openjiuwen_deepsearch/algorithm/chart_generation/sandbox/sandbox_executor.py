@@ -134,6 +134,14 @@ RESTRICTED_MODULES = frozenset(
         "gc",         # gc 可能影响内存管理
         "traceback",  # traceback.print_tb 可能泄露信息
         "dis",        # 反汇编模块
+        # C 级后端模块：os / socket / subprocess / ctypes 的实际实现层。
+        # 直接 import 可完全绕过上述 Python 层包装（posix.system 即原生
+        # 系统调用，_posixsubprocess 可直接拉起子进程），必须一并禁入。
+        "posix",             # os 的 POSIX 实现层
+        "nt",                # os 的 Windows 实现层
+        "_socket",           # socket 的 C 实现层
+        "_posixsubprocess",  # subprocess 的 C 实现层
+        "_ctypes",           # ctypes 的 C 实现层
     }
 )
 
@@ -324,7 +332,17 @@ def _build_sanitized_exception(exc):
     """
     _exc_type = type(exc)
     _msg = str(exc)
-    _clean = _exc_type(_msg)
+    try:
+        _clean = _exc_type(_msg)
+    except Exception:
+        # 多参数构造的异常类（json.JSONDecodeError / UnicodeDecodeError /
+        # SyntaxError 等）无法用单字符串重建：先按原始 args 全参重建保住
+        # 类型与信息；仍失败再退化为 RuntimeError。重建本身抛 TypeError
+        # 会让守卫失效并叠加出 SystemError。
+        try:
+            _clean = _exc_type(*exc.args)
+        except Exception:
+            _clean = RuntimeError("%s: %s" % (_exc_type.__name__, _msg))
     _clean.__cause__ = None
     _clean.__context__ = None
     _clean.__suppress_context__ = True
@@ -378,7 +396,17 @@ def _init_c_proxy_factory():
                 kw = _cast(kwargs_ptr, _py_object).value if kwargs_ptr else {}
                 pair = (True, py_fn(*args, **kw))
             except BaseException as exc:
-                clean = type(exc)(str(exc))
+                try:
+                    clean = type(exc)(str(exc))
+                except Exception:
+                    # 多参数构造的异常类按原始 args 全参重建；仍失败退化为
+                    # RuntimeError 保留类型名与信息。若让重建异常逸出 ctypes
+                    # 回调，用户只会看到 "returned NULL without setting an
+                    # exception" 的 SystemError。
+                    try:
+                        clean = type(exc)(*exc.args)
+                    except Exception:
+                        clean = RuntimeError("%s: %s" % (type(exc).__name__, exc))
                 clean.__cause__ = None
                 clean.__context__ = None
                 clean.__suppress_context__ = True
@@ -1095,6 +1123,25 @@ io.FileIO = _make_opaque_callable(_safe_fileio)
 if _io_c_module is not None:
     _io_c_module.FileIO = _make_opaque_callable(_safe_fileio)
 
+
+def _safe_open_code(path):
+    """open_code 等价入口守卫：只读二进制打开，走同一读取白名单。
+
+    io.open_code / _io.open_code（CPython 3.8+）不经过 open / io.FileIO，
+    是 F-005 读取白名单之外的等价入口；io 虽禁止用户直接 import，但真实
+    io 模块可经后续导入模块的属性链拿到（如 gzip.io / logging.io）。
+    """
+    try:
+        _target = _check_read(path)
+        return _orig_open(_target, "rb")
+    except BaseException as _exc:
+        raise _build_sanitized_exception(_exc) from None
+
+
+io.open_code = _make_opaque_callable(_safe_open_code)
+if _io_c_module is not None:
+    _io_c_module.open_code = _make_opaque_callable(_safe_open_code)
+
 _orig_os_open = _os.open
 _WRITE_FLAGS = (
     getattr(_os, "O_WRONLY", 0) | getattr(_os, "O_RDWR", 0)
@@ -1323,7 +1370,7 @@ _exec_namespace["__name__"] = _SANDBOX_USER_MARKER
 # globals 级 __import__：import 语句优先查 globals 的 __import__，
 # 用户改写 __name__ / 伪造 globals 都绕不过该守卫（F-001 审查修复）
 _exec_namespace["__import__"] = _safe_builtins['__import__']
-# 注册用户命名空间：守卫版 sys._getframe 以此为放行边界（见 _frame_chain_is_clean）
+# 注册用户命名空间：供运行期识别用户命名空间对象（帧访问已 fail-closed，见 _guarded_getframe）
 _SANDBOX_RUNTIME["exec_namespace"] = _exec_namespace
 
 # 注入常用科学计算模块到隔离命名空间
@@ -1370,42 +1417,17 @@ def _build_os_namespace_proxy():
 # _REAL_SYS / _REAL_GETFRAME / _REAL_CURRENT_FRAMES 已在 Phase 2 前部捕获。
 
 
-def _frame_chain_is_clean(_frame):
-    """从 _frame 沿 f_back 向下检查帧链是否落在沙箱边界内。
-
-    放行条件：沿 f_back 到达用户命名空间（_exec_namespace）之前，任何帧的
-    f_globals 都不得持有真实 sys 模块。worker 引导脚本与 C 级代理工厂的
-    命名空间都持有真实 sys，因此天然被拦截；已清理的受信任模块字典
-    （sys 引用替换为 shim）与用户子命名空间一律放行。
-    """
-    _user_ns = _SANDBOX_RUNTIME.get("exec_namespace")
-    while _frame is not None:
-        _g = _frame.f_globals
-        if _user_ns is not None and _g is _user_ns:
-            return True
-        if not isinstance(_g, dict) or _g.get("sys") is _REAL_SYS:
-            return False
-        _frame = _frame.f_back
-    return False
-
-
 def _guarded_getframe(depth=0):
-    # 调用链恒为：用户帧 → C 级代理的 _dispatch 帧 → 本函数（C 级 PyCFunction
-    # 调用本身不产生额外帧）。用户请求的 depth 以其自身帧为 0，故真实深度 +2。
-    try:
-        _frame = _REAL_GETFRAME(int(depth) + 2)
-    except (TypeError, ValueError):
-        raise PermissionError("sys._getframe() depth is invalid in the sandbox.") from None
-    if not _frame_chain_is_clean(_frame):
-        raise PermissionError(
-            "sys._getframe() beyond the sandbox boundary is not allowed."
-        )
-    return _frame
+    # 一律拒绝（fail-closed）：无法限制"拿到帧对象之后"的行为——用户帧的
+    # f_back 链可以继续向外走到 worker 引导帧（持有 _orig_open、真实
+    # builtins 等敏感全局），任何放行条件都只能校验链上已经过的部分。
+    # 因此帧访问对用户代码必须整体关闭。
+    raise PermissionError("sys._getframe() is not allowed in the sandbox.")
 
 
 def _guarded_current_frames():
-    _frames = _REAL_CURRENT_FRAMES()
-    return {tid: f for tid, f in _frames.items() if _frame_chain_is_clean(f)}
+    # 同 _guarded_getframe：帧对象一旦交给用户即不可控，整体拒绝。
+    raise PermissionError("sys._current_frames() is not allowed in the sandbox.")
 
 
 def _blocked_sys_trace(*args, **kwargs):
@@ -1513,8 +1535,7 @@ def _sanitize_all_module_dicts():
         if _mod_obj is None:
             continue
         # __main__ 是 worker 引导脚本自身：其代码（结果收集 / sys.exit 等）
-        # 依赖真实 sys，且其命名空间必须保持"持真实 sys = 脏帧"，供
-        # _frame_chain_is_clean 判定为边界之外。
+        # 依赖真实 sys，清洗会把引导逻辑自身打断，必须原样保留。
         if _mod_name == "__main__":
             continue
         # 导入机制自身的模块字典不能清理：_bootstrap._new_module 是
@@ -1561,7 +1582,10 @@ def _build_safe_module_proxy(_mod_obj, _mod_name):
 
     def _wrap_mod(mod_obj, depth=0):
         if depth > 2:
-            return mod_obj
+            # 超过包装深度不得返回真实模块对象：__spec__ / __loader__ /
+            # __dict__ 与模块内 os/sys 引用会随深度泄漏给用户，改返回
+            # 全阻断代理（属性访问一律 PermissionError）。
+            return _make_value_proxy({})
         _values = {}
         _mod_dict = getattr(mod_obj, "__dict__", None)
         if not isinstance(_mod_dict, dict):
