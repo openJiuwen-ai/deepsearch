@@ -142,12 +142,17 @@ Docker Compose 按以下优先级加载环境变量（从高到低）：
 - 固定配置（如 `BACKEND_PORT=8000`、`HOST=0.0.0.0`）在 `environment` 中强制覆盖
 - 用户自定义配置（LLM 密钥、数据库密码等）通过 `.env` 文件注入
 
+> **⚠️ 安全要求**：`HOST=0.0.0.0` 为非回环绑定，必须在 `.env`（或宿主环境变量）中配置
+> `API_AUTH_TOKEN`，否则后端启动时会直接拒绝启动（fail closed）。配置后所有 `/api/*`
+> 请求需携带 `Authorization: Bearer <token>` 或 `X-API-Token` 头。
+
 ### 后端运行时配置
 
 | 环境变量 | 说明 | 默认值 | 示例 |
 |----------|------|--------|------|
 | `BACKEND_PORT` | 主后端服务监听端口 | `6000` | `8000`（Docker Compose 中） |
 | `HOST` | 后端监听地址 | `127.0.0.1` | `0.0.0.0`（Docker Compose 中） |
+| `API_AUTH_TOKEN` | API 认证 Token；非回环绑定（如 `0.0.0.0`）时必配，否则拒绝启动 | 空（仅允许回环绑定） | 在 `.env` 中设置 |
 
 ### 数据库配置
 

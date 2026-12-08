@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 import uvicorn
 
+from server.core.api_auth import auth_enabled, validate_bind_security
 from server.core.cancel_bus import start_cancel_listener, stop_cancel_listener
 from server.core.database import Base, engine
 from server.core.db_sync import run_database_sync
@@ -50,6 +51,13 @@ async def lifespan_func(input_app: FastAPI):
     """
     # Startup
     logger.info("🚀 Starting openJiuwen-DeepSearch Server...")
+    if auth_enabled():
+        logger.info("🔐 API authentication enabled (API_AUTH_TOKEN).")
+    else:
+        logger.warning(
+            "⚠️ API_AUTH_TOKEN is not configured; API authentication is DISABLED. "
+            "Set API_AUTH_TOKEN (and optionally API_AUTH_ALLOWED_SPACES) to protect /api/* endpoints."
+        )
     await init_runner()
     # 启动跨进程取消监听，仅在 redis checkpointer 模式下生效
     await start_cancel_listener()
@@ -102,13 +110,15 @@ async def lifespan_func(input_app: FastAPI):
 
 
 # Create FastAPI app
+# 启用 API 认证时，docs/openapi 端点一并关闭（避免接口清单泄露给未认证方）
+_auth_on = auth_enabled()
 app = FastAPI(
     title="openJiuwen-DeepSearch API",
     description="Backend API for openJiuwen-DeepSearch",
     version="1.0.0",
-    docs_url="/api/docs",
-    redoc_url="/api/redoc",
-    openapi_url="/api/openapi.json",
+    docs_url=None if _auth_on else "/api/docs",
+    redoc_url=None if _auth_on else "/api/redoc",
+    openapi_url=None if _auth_on else "/api/openapi.json",
     lifespan=lifespan_func,
     # 添加Swagger UI的OAuth2配置
     swagger_ui_init_oauth={
@@ -147,13 +157,16 @@ def main():
     """读取运行配置并启动后端服务。"""
     # Development configuration
     config = {
-        "host": os.getenv("HOST", "0.0.0.0"),
+        "host": os.getenv("HOST", "127.0.0.1"),
         "port": int(os.getenv("BACKEND_PORT", "8000")),
         "reload": False,
         "log_level": "info",
         "access_log": True,
         "workers": int(os.getenv("WORKER_NUM", 1)),
     }
+
+    # fail closed：非回环绑定且未配置 API_AUTH_TOKEN 时拒绝启动（F-009/F-008）
+    validate_bind_security(config["host"])
 
     logger.info("🚀 Starting openJiuwen-DeepSearch Server in development mode...")
     logger.info(f"📍 Server will be available at: http://{config['host']}:{config['port']}")
