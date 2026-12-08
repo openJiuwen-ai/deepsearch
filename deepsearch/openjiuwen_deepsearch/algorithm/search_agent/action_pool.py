@@ -67,7 +67,8 @@ class ActionPool:
         depth = action.state.depth
         if self.config.depth_weight:
             if depth > DEPTH_PENALTY_THRESHOLD:
-                score *= (MAX_STATE_DEPTH - depth) / DEPTH_PENALTY_DENOMINATOR
+                penalty = (MAX_STATE_DEPTH - depth) / DEPTH_PENALTY_DENOMINATOR
+                score *= max(0.0, penalty)
             if depth < SHALLOW_DEPTH_THRESHOLD:
                 score += SHALLOW_DEPTH_BONUS
         return score
@@ -299,28 +300,65 @@ class ActionPool:
             if not self._pool:
                 continue
 
-            # Base scores from cache.
-            action_scores = [self._get_score(a) for a in self._pool]
+            # Base scores from cache; clamp to a non-negative weight so a deep
+            # branch can never produce a negative sampling weight.
+            action_scores = [max(0.0, self._get_score(a)) for a in self._pool]
+
+            # If every base score is zero (e.g. depth cap reached) we are in the
+            # zero-weight fallback path. Compute the fallback weights *before*
+            # applying the pool-relative uniqueness adjustment so that adjustment
+            # still applies, and respect ``self.config.depth_weight`` as asked
+            # in review.
+            if sum(action_scores) <= 0:
+                # The fallback must not resurrect capped actions forever: if it
+                # kept handing them weight, the pool would never drain, so
+                # ``retry_count_on_empty_action_space`` and ACTION_POOL_DEPLETED
+                # could never fire and the search would just burn its exploration
+                # budget drilling down one dead branch.
+                eligible = [
+                    (idx, a) for idx, a in enumerate(self._pool)
+                    if a.state.depth < MAX_STATE_DEPTH
+                ]
+                if not eligible:
+                    # Nothing left below the cap: return fewer than k so the
+                    # caller sees an empty action space and runs its retry /
+                    # termination logic instead of sampling a capped branch.
+                    break
+                if self.config.depth_weight:
+                    # Shallower actions are likelier, but every eligible action
+                    # keeps a non-zero weight so sampling does not starve.
+                    action_scores = [
+                        float(max(1, MAX_STATE_DEPTH - a.state.depth + 1))
+                        for _, a in eligible
+                    ]
+                else:
+                    # ``depth_weight=False`` means depth is not a preference at
+                    # all, so the fallback must stay uniform.
+                    action_scores = [1.0 for _ in eligible]
+            else:
+                eligible = list(enumerate(self._pool))
 
             # Pool-relative adjustment: down-weight over-represented states.
             if self.config.promote_unique_states:
                 unique_states: dict[str, int] = {}
-                for action_item in self._pool:
+                for _, action_item in eligible:
                     h = self._state_hash(action_item)
                     unique_states[h] = unique_states.get(h, 0) + 1
-                for j, action_item in enumerate(self._pool):
+                for j, (_, action_item) in enumerate(eligible):
                     h = self._state_hash(action_item)
                     if unique_states[h] > MULTIPLE_STATES_DIVISOR_THRESHOLD:
                         action_scores[j] /= unique_states[h]
 
             total = sum(action_scores)
             if total <= 0:
-                continue
+                # Defensive: fallback weights are positive by construction and
+                # the uniqueness adjustment only shrinks them.
+                break
             normal_action_scores = [score / total for score in action_scores]
             sample_idx = random.choices(
-                range(len(self._pool)),
+                range(len(eligible)),
                 weights=normal_action_scores,
                 k=1,
             )[0]
-            sampled_actions.append(self._pool.pop(sample_idx))
+            sampled_actions.append(self._pool.pop(eligible[sample_idx][0]))
         return immediate + sampled_actions
