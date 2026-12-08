@@ -143,12 +143,18 @@ Docker Compose loads environment variables in the following priority order (high
 - Fixed configuration (e.g., `BACKEND_PORT=8000`, `HOST=0.0.0.0`) is explicitly set in the `environment` block to override defaults
 - User-specific configuration (LLM keys, database passwords, etc.) is injected via `.env` file
 
+> **⚠️ Security requirement**: `HOST=0.0.0.0` is a non-loopback bind. You must set
+> `API_AUTH_TOKEN` in `.env` (or as a host environment variable), otherwise the backend
+> refuses to start (fail closed). Once set, all `/api/*` requests must carry an
+> `Authorization: Bearer <token>` or `X-API-Token` header.
+
 ### Backend runtime
 
 | Variable | Description | Default | Example |
 |----------|-------------|---------|---------|
 | `BACKEND_PORT` | Main backend service port | `6000` | `8000` (Docker Compose) |
 | `HOST` | Backend listen address | `127.0.0.1` | `0.0.0.0` (Docker Compose) |
+| `API_AUTH_TOKEN` | API auth token; required for non-loopback binds (e.g. `0.0.0.0`), otherwise startup is refused | empty (loopback binds only) | set in `.env` |
 
 ### Database
 

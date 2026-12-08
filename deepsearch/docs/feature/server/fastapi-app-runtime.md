@@ -48,10 +48,12 @@ Server 运行时把后端 API、数据库、openJiuwen Runner、Checkpointer、�
 - SQLite 默认写入 `data/databases/agent.db`；MySQL 使用 `DB_HOST`、`DB_PORT`、`DB_USER`、`DB_PASSWORD` 和 `DEEPSEARCH_DB_NAME`。
 - `CHECKPOINTER_TYPE` 支持 `in_memory`、`persistence`、`redis`。
 - Redis checkpointer 使用 `REDIS_URL`、`REDIS_CLUSTER_MODE`、`REDIS_TTL` 和 `REDIS_REFRESH_ON_READ`。
-- `uvicorn` 启动配置读取 `HOST`、`BACKEND_PORT` 和 `WORKER_NUM`。
+- `uvicorn` 启动配置读取 `HOST`、`BACKEND_PORT` 和 `WORKER_NUM`；`HOST` 默认 `127.0.0.1`（仅本机访问）。
+- API 认证：配置 `API_AUTH_TOKEN` 后所有 `/api/*` 路由要求 `Authorization: Bearer <token>` 或 `X-API-Token` 头；可选 `API_AUTH_ALLOWED_SPACES`（逗号分隔 space_id 白名单）做租户归属校验（来源覆盖路径参数、查询参数、JSON 请求体与 multipart 表单字段）。
 
 ## 边界与错误处理
 
+- 启动期 fail closed：`HOST` 绑定非回环地址且未配置 `API_AUTH_TOKEN` 时，`validate_bind_security` 直接拒绝启动（RuntimeError）。Docker Compose 部署需在 `.env` 中配置 `API_AUTH_TOKEN`。
 - 不支持的 `DB_TYPE` 会在构建数据库 URL 时抛异常。
 - 不支持的 `CHECKPOINTER_TYPE` 会阻止 Runner 初始化。
 - `CHECKPOINTER_TYPE=redis` 且 `DB_TYPE` 不是 MySQL 时，`Settings` 校验失败。
