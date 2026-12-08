@@ -2,24 +2,33 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
 """API 认证与租户归属校验。
 
-此前 deepsearch 服务所有路由均无认证（F-009），未认证调用者可匿名访问
-全部接口。这里提供：
+此前 deepsearch 服务所有路由均无认证（F-009），且 space_id 由请求体提供、
+从不与主体比对（F-008），未认证调用者可跨租户列/读/删。这里提供：
 
 1. ``require_api_token``：可配置的 Bearer Token 认证依赖。设置环境变量
    ``API_AUTH_TOKEN`` 后，挂载该依赖的所有 /api/* 路由强制校验
    （支持 ``Authorization: Bearer <token>`` 或 ``X-API-Token`` 头，
    使用恒定时间比较）；未设置时跳过校验。
-2. ``validate_bind_security``：启动期安全校验。绑定非回环地址且未配置
+2. ``require_authorized_space``：租户归属校验依赖。设置
+   ``API_AUTH_ALLOWED_SPACES``（逗号分隔白名单）后，请求中的 space_id
+   （路径参数、查询参数、JSON 请求体或 multipart 表单字段，任一来源取到
+   即校验）必须位于白名单内，越权空间统一按 404 处理，避免跨租户枚举
+   与操作；未设置时放行。
+3. ``validate_bind_security``：启动期安全校验。绑定非回环地址且未配置
    ``API_AUTH_TOKEN`` 时直接拒绝启动（fail closed），避免默认部署将
    无认证服务暴露到非回环网络。
 """
 import hmac
+import logging
 import os
 from typing import Annotated, Optional
 
-from fastapi import Header, HTTPException, status
+from fastapi import Header, HTTPException, Request, status
+
+logger = logging.getLogger(__name__)
 
 API_TOKEN_ENV = "API_AUTH_TOKEN"
+ALLOWED_SPACES_ENV = "API_AUTH_ALLOWED_SPACES"
 
 
 def auth_enabled() -> bool:
@@ -80,4 +89,80 @@ def validate_bind_security(host: str) -> None:
             "Refusing to bind deepsearch server to a non-loopback address "
             f"({host}) without API authentication. Set API_AUTH_TOKEN "
             "(recommended) or bind HOST to 127.0.0.1/localhost."
+        )
+
+
+def _allowed_spaces() -> list[str]:
+    raw = os.getenv(ALLOWED_SPACES_ENV, "")
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _collect_str_values(raw) -> list[str]:
+    if isinstance(raw, str) and raw:
+        return [raw]
+    return []
+
+
+async def _extract_space_ids(request: Request) -> list[str]:
+    """收集路径参数、查询参数、JSON 请求体或表单中的全部 space_id。
+
+    不提前返回首个命中项：调用方可能同时在查询串与请求体/表单里提供
+    ``space_id``（或传多个同名查询/表单参数），必须全部收集后逐一校验，
+    防止以白名单 query 参数掩护越权 body 的跨租户绕过。
+    同时按 ``Content-Type`` 分流请求体解析，避免对 multipart 文件上传
+    无条件调用 ``request.json()`` 造成整份上传数据在内存中冗余缓冲。
+    """
+    found: list[str] = []
+
+    path_space = request.path_params.get("space_id") if request.path_params else None
+    found.extend(_collect_str_values(path_space))
+
+    if request.query_params:
+        for val in request.query_params.getlist("space_id"):
+            found.extend(_collect_str_values(val))
+
+    content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+    if content_type in ("application/json", "text/json") or content_type.endswith("+json"):
+        try:
+            payload = await request.json()
+        except ValueError as exc:
+            logger.debug("[AUTH] Failed to parse JSON body when extracting space_id: %s", exc)
+            payload = None
+        if isinstance(payload, dict):
+            found.extend(_collect_str_values(payload.get("space_id")))
+    elif content_type in ("multipart/form-data", "application/x-www-form-urlencoded"):
+        try:
+            form = await request.form()
+        except Exception as exc:
+            logger.debug("[AUTH] Failed to parse form body when extracting space_id: %s", exc)
+            form = None
+        if form is not None:
+            for val in form.getlist("space_id"):
+                found.extend(_collect_str_values(val))
+
+    return found
+
+
+async def require_authorized_space(request: Request) -> None:
+    """校验请求中出现的所有 space_id 是否属于当前主体。
+
+    配置了 ``API_AUTH_ALLOWED_SPACES`` 白名单后，路径/查询/请求体中任一
+    ``space_id`` 不在白名单内，或不同来源提供了不一致的 ``space_id``，
+    统一按 404（资源不存在）处理；未配置白名单时放行。
+    """
+    allowed = _allowed_spaces()
+    if not allowed:
+        return
+    space_ids = await _extract_space_ids(request)
+    if not space_ids:
+        return
+    unauthorized = [sid for sid in space_ids if sid not in allowed]
+    if unauthorized or len(set(space_ids)) > 1:
+        logger.warning(
+            "[AUTH] Rejected request with unauthorized or conflicting space_id(s): %s",
+            space_ids,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Resource not found",
         )

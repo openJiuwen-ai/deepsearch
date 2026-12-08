@@ -2,7 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
 from fastapi import Depends, FastAPI, APIRouter
 
-from server.core.api_auth import require_api_token
+from server.core.api_auth import require_api_token, require_authorized_space
 from server.routers import (
     deepsearch_run,
     report,
@@ -46,9 +46,10 @@ def router_register(app: FastAPI):
 
 def register_deepsearch_router():
     """Register sub routers to deepsearch routers."""
+    # F-008：space_id 来自请求体，必须按主体白名单校验归属
     deepsearch_router = APIRouter(
         prefix="/api/v1/agent/deepsearch",
-        dependencies=[Depends(require_api_token)],
+        dependencies=[Depends(require_api_token), Depends(require_authorized_space)],
     )
     deepsearch_router.include_router(deepsearch_run.run_router, prefix="/run", tags=["Run"])
     deepsearch_router.include_router(deepsearch_run.brief_run_router, prefix="/run_brief", tags=["Run"])
@@ -63,7 +64,7 @@ def register_knowledge_base_router():
     """Register knowledge base router."""
     knowledge_base_router = APIRouter(
         prefix="/api/kb",
-        dependencies=[Depends(require_api_token)],
+        dependencies=[Depends(require_api_token), Depends(require_authorized_space)],
     )
     knowledge_base_router.include_router(knowledge_base.knowledge_base_router, tags=["Knowledge Base"])
     return knowledge_base_router

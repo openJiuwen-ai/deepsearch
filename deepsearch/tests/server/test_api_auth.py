@@ -1,20 +1,22 @@
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
-"""API Token 认证及非回环绑定校验单测。"""
+"""API Token 认证、多来源 space_id 校验及非回环绑定校验单测。"""
 
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 import pytest
 
 from server.core.api_auth import (
+    ALLOWED_SPACES_ENV,
     API_TOKEN_ENV,
     require_api_token,
+    require_authorized_space,
     validate_bind_security,
 )
 
 
 def _build_test_app() -> FastAPI:
-    app = FastAPI(dependencies=[Depends(require_api_token)])
+    app = FastAPI(dependencies=[Depends(require_api_token), Depends(require_authorized_space)])
 
     @app.post("/api/test/json")
     async def json_endpoint(payload: dict):
@@ -33,6 +35,7 @@ def _build_test_app() -> FastAPI:
 
 def test_require_api_token_enforces_when_configured(monkeypatch):
     monkeypatch.setenv(API_TOKEN_ENV, "secret-token-123")
+    monkeypatch.delenv(ALLOWED_SPACES_ENV, raising=False)
     client = TestClient(_build_test_app())
 
     resp = client.post("/api/test/json", json={"space_id": "s1"})
@@ -51,6 +54,49 @@ def test_require_api_token_enforces_when_configured(monkeypatch):
         headers={"X-API-Token": "secret-token-123"},
     )
     assert resp_x.status_code == 200
+
+
+def test_require_authorized_space_blocks_cross_source_bypass(monkeypatch):
+    """F-008：禁止以合法 query space_id 掩护 JSON/form body 中的越权 space_id。"""
+    monkeypatch.delenv(API_TOKEN_ENV, raising=False)
+    monkeypatch.setenv(ALLOWED_SPACES_ENV, "space_a")
+    client = TestClient(_build_test_app())
+
+    # query=space_a（合法）+ JSON body=space_b（越权）必须返回 404
+    resp_json = client.post("/api/test/json?space_id=space_a", json={"space_id": "space_b"})
+    assert resp_json.status_code == 404
+
+    # 多个同名 query 参数包含越权值必须返回 404
+    resp_multi_q = client.post(
+        "/api/test/json?space_id=space_a&space_id=space_b",
+        json={"space_id": "space_a"},
+    )
+    assert resp_multi_q.status_code == 404
+
+    # path=space_a + JSON body=space_b 必须返回 404
+    resp_path_body = client.post("/api/test/spaces/space_a/items", json={"space_id": "space_b"})
+    assert resp_path_body.status_code == 404
+
+    # multipart form：query=space_a + form=space_b 必须返回 404
+    resp_form = client.post(
+        "/api/test/upload?space_id=space_a",
+        data={"space_id": "space_b"},
+    )
+    assert resp_form.status_code == 404
+
+    # 全部来源一致且在白名单内放行
+    resp_ok = client.post("/api/test/json?space_id=space_a", json={"space_id": "space_a"})
+    assert resp_ok.status_code == 200
+
+
+def test_require_authorized_space_conflicting_allowed_spaces_rejected(monkeypatch):
+    """即使两个 space_id 都在白名单内，跨来源不一致也拒绝，防止请求语义混淆。"""
+    monkeypatch.delenv(API_TOKEN_ENV, raising=False)
+    monkeypatch.setenv(ALLOWED_SPACES_ENV, "space_a,space_b")
+    client = TestClient(_build_test_app())
+
+    resp = client.post("/api/test/json?space_id=space_a", json={"space_id": "space_b"})
+    assert resp.status_code == 404
 
 
 def test_validate_bind_security(monkeypatch):
