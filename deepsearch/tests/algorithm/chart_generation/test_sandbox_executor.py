@@ -37,15 +37,170 @@ def _lit(value) -> str:
     return json.dumps(str(value))
 
 
-def test_os_open_cannot_write_outside_workdir(executor):
-    target = OUTSIDE_DIR / "_sandbox_denied_write.txt"
-    code = (
-        "import os\n"
-        f"fd = os.open({_lit(target)}, os.O_WRONLY | os.O_CREAT)\n"
-        "os.write(fd, b'x')\n"
-        "os.close(fd)\n"
-        "print('wrote')\n"
+def test_user_code_cannot_import_os_sys_io_main(executor):
+    """F-001：用户代码禁止导入真实 os/sys/io/_io 与 worker 自身（__main__）。
+
+    真实模块的元属性（__spec__/__loader__/__main__ 全局命名空间）可被用来
+    绕过沙箱内其它限制；用户命名空间的 os 是白名单代理视图。
+    """
+    for snippet in (
+        "import os\nprint('imported')\n",
+        "import sys\nprint('imported')\n",
+        "import io\nprint('imported')\n",
+        "import _io\nprint('imported')\n",
+        "import os.path\nprint('imported')\n",
+        "from os import path\nprint('imported')\n",
+        "import __main__\nprint('imported')\n",
+        "import importlib\nimportlib.import_module('os')\nprint('imported')\n",
+    ):
+        result = _run(executor, snippet)
+        assert result["error"] is True, snippet
+        assert "ImportError" in result["stderr"], (snippet, result["stderr"])
+        assert "imported" not in result["stdout"]
+
+
+def test_injected_os_is_whitelisted_proxy(executor):
+    """注入的 os 只暴露白名单属性，元属性与危险入口不可达。"""
+    result = _run(
+        executor,
+        "print(os.getcwd() is not None, os.path.join('a', 'b'), os.sep in ('/', '\\\\'))\n",
     )
+    assert result["error"] is False, result["stderr"]
+    assert "True a" in result["stdout"]
+
+    for snippet in (
+        "print(os.system)\n",
+        "print(os.__spec__)\n",
+        "print(os.path.join.__globals__)\n",
+        "print(os.getcwd.__self__)\n",
+        "print(os.path.exists.__self__)\n",
+    ):
+        result = _run(executor, snippet)
+        assert result["error"] is True, snippet
+        assert "PermissionError" in result["stderr"], (snippet, result["stderr"])
+
+
+def test_builtin_proxies_block_object_graph_traversal(executor):
+    """F-001：print.__self__ / open.__globals__ 等对象图回溯必须被阻断。"""
+    for snippet in (
+        "print(print.__self__)\n",
+        "b = print.__self__\nb.exec('import os; os.system(1)')\n",
+        "print(open.__globals__)\n",
+        "print(len.__self__)\n",
+        "print(getattr.__globals__)\n",
+        "print(sorted.__self__)\n",
+        # 类对象回溯阻断（type(proxy).__call__.__closure__ / type.__getattribute__）
+        "T = type(print)\nprint(T.__call__.__closure__)\n",
+        "T = type(os)\nprint(T.__getattribute__.__closure__)\n",
+        "print(type(print).__dict__)\n",
+    ):
+        result = _run(executor, snippet)
+        assert result["error"] is True, snippet
+        assert "PermissionError" in result["stderr"], (snippet, result["stderr"])
+
+
+def test_caught_sandbox_exception_does_not_leak_worker_globals(executor):
+    """F-001 / Ryan#2：捕获沙箱异常后，不可沿 e.__traceback__ 回溯 worker 敏感全局字典。"""
+    snippets = [
+        (
+            "try:\n"
+            "    open('/nonexistent_outside/secret.txt')\n"
+            "except Exception as e:\n"
+            "    tb = e.__traceback__\n"
+            "    while tb is not None:\n"
+            "        g = tb.tb_frame.f_globals\n"
+            "        if '_orig_open' in g or '_SANDBOX_RUNTIME' in g:\n"
+            "            print('LEAKED')\n"
+            "        tb = tb.tb_next\n"
+            "print('SAFE')\n"
+        ),
+        (
+            "try:\n"
+            "    import os\n"
+            "except Exception as e:\n"
+            "    tb = e.__traceback__\n"
+            "    while tb is not None:\n"
+            "        g = tb.tb_frame.f_globals\n"
+            "        if '_orig_import' in g or '_SANDBOX_RUNTIME' in g:\n"
+            "            print('LEAKED')\n"
+            "        tb = tb.tb_next\n"
+            "print('SAFE')\n"
+        ),
+        (
+            "try:\n"
+            "    from pathlib import Path\n"
+            "    Path('/nonexistent_outside/out.txt').write_text('x')\n"
+            "except Exception as e:\n"
+            "    tb = e.__traceback__\n"
+            "    while tb is not None:\n"
+            "        g = tb.tb_frame.f_globals\n"
+            "        if '_orig_open' in g or '_orig_fileio' in g:\n"
+            "            print('LEAKED')\n"
+            "        tb = tb.tb_next\n"
+            "print('SAFE')\n"
+        ),
+    ]
+    for snippet in snippets:
+        result = _run(executor, snippet)
+        assert result["error"] is False, (snippet, result["stderr"])
+        assert "LEAKED" not in result["stdout"]
+        assert "SAFE" in result["stdout"]
+
+
+def test_injected_stdlib_and_scientific_modules_block_escape(executor):
+    """注入的 json/math/re 等模块使用代理视图，不可经函数 __globals__ 或跨模块引用逃逸。"""
+    for snippet in (
+        "print(json.__spec__)\n",
+        "print(json.loads.__globals__)\n",
+        "print(re.os)\n",
+        "import json as j\nprint(j.dumps.__globals__)\n",
+    ):
+        result = _run(executor, snippet)
+        assert result["error"] is True, snippet
+        assert "PermissionError" in result["stderr"], (snippet, result["stderr"])
+
+    ok_code = (
+        "import json\n"
+        "data = json.loads(json.dumps({'k': [1, 2]}))\n"
+        "print(data['k'], re.findall(r'\\d+', 'a1b2'))\n"
+    )
+    ok_res = _run(executor, ok_code)
+    assert ok_res["error"] is False, ok_res["stderr"]
+    assert "[1, 2] ['1', '2']" in ok_res["stdout"]
+
+
+@requires_matplotlib
+def test_matplotlib_proxy_blocks_sys_and_globals_escape(executor):
+    """matplotlib / plt 代理不可暴露 plt.sys 或 plt.plot.__globals__。"""
+    for snippet in (
+        "print(plt.sys)\n",
+        "print(plt.plot.__globals__)\n",
+        "import matplotlib.pyplot as p\nprint(p.sys)\n",
+    ):
+        result = _run(executor, snippet)
+        assert result["error"] is True, snippet
+        assert "PermissionError" in result["stderr"], (snippet, result["stderr"])
+
+
+def test_user_code_can_still_use_injected_modules(executor):
+    """正常图表代码路径不受影响：print/open/math/类型判断照常工作。"""
+    code = (
+        "import math\n"
+        "print(math.sqrt(4), len('abc'), isinstance('x', str), type(1) is int)\n"
+        "open('proxy_ok.txt', 'w').write('ok')\n"
+        "print(open('proxy_ok.txt').read())\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "2.0 3 True True" in result["stdout"]
+    assert "ok" in result["stdout"]
+
+
+def test_os_open_cannot_write_outside_workdir(executor):
+    # 用户代码已无法 import os（见 test_user_code_cannot_import_os_sys_io_main），
+    # 该用例验证等价的 pathlib 写入路径仍受工作目录白名单约束。
+    target = OUTSIDE_DIR / "_sandbox_denied_write.txt"
+    code = f"from pathlib import Path\nPath({_lit(target)}).write_text('x')\nprint('wrote')\n"
     result = _run(executor, code)
 
     assert result["error"] is True
@@ -55,12 +210,7 @@ def test_os_open_cannot_write_outside_workdir(executor):
 
 def test_os_open_cannot_read_outside_allowlist(executor):
     target = Path(__file__).resolve()
-    code = (
-        "import os\n"
-        f"fd = os.open({_lit(target)}, os.O_RDONLY)\n"
-        "print(len(os.read(fd, 16)))\n"
-        "os.close(fd)\n"
-    )
+    code = f"print(open({_lit(target)}).read(16))\n"
     result = _run(executor, code)
 
     assert result["error"] is True
@@ -78,9 +228,10 @@ def test_pathlib_write_cannot_escape_workdir(executor):
 
 
 def test_os_remove_cannot_touch_files_outside_workdir(executor):
+    # 用户代码无法 import os；等价删除路径经 pathlib 仍受白名单约束。
     target = OUTSIDE_DIR / "_sandbox_denied_remove.txt"
     target.write_text("keep me\n", encoding="utf-8")
-    code = f"import os\nos.remove({_lit(target)})\nprint('removed')\n"
+    code = f"from pathlib import Path\nPath({_lit(target)}).unlink()\nprint('removed')\n"
     try:
         result = _run(executor, code)
         assert result["error"] is True
@@ -101,22 +252,19 @@ def test_dotted_blacklist_blocks_asyncio_subprocess(executor):
 
 @pytest.mark.skipif(sys.platform != "win32", reason="os.startfile 仅 Windows 存在")
 def test_os_startfile_is_blocked(executor):
-    code = "import os\nos.startfile('calc.exe')\nprint('started')\n"
-    result = _run(executor, code)
-
+    # 用户代码无法 import os，os.startfile 等危险入口对用户代码不可达
+    result = _run(executor, "import os\nos.startfile('calc.exe')\nprint('started')\n")
     assert result["error"] is True
-    assert "PermissionError" in result["stderr"]
+    assert "ImportError" in result["stderr"]
 
 
 def test_legit_write_and_read_inside_workdir_still_work(executor):
     code = (
         "from pathlib import Path\n"
-        "import os\n"
         "Path('legit.txt').write_text('ok', encoding='utf-8')\n"
-        "fd = os.open('legit2.txt', os.O_WRONLY | os.O_CREAT)\n"
-        "os.write(fd, b'ok')\n"
-        "os.close(fd)\n"
+        "open('legit2.txt', 'w').write('ok2')\n"
         "print(Path('legit.txt').read_text(encoding='utf-8'))\n"
+        "print(open('legit2.txt').read())\n"
     )
     result = _run(executor, code)
 
@@ -127,13 +275,17 @@ def test_legit_write_and_read_inside_workdir_still_work(executor):
 def test_os_symlink_to_outside_allowlist_is_denied(executor):
     """symlink 的 src 也要校验：否则可先挂链、再顺着链接读取白名单外的文件。
 
+    用户代码无法 import os，改经 pathlib.symlink_to 走同一个 os.symlink 守卫；
+    Path.symlink_to 的语义是在"调用者路径"上创建指向 target 的链接，因此
+    link 必须作为调用者、白名单外的 OUTSIDE_DIR 作为 target 参数传入，
+    这样被拒绝的才是 src（读取侧）白名单校验。
     守卫在真正调用 os.symlink 之前就拒绝，因此该用例不依赖平台是否允许创建
     符号链接。
     """
     link = Path(executor.working_dir) / "_sandbox_denied_link"
     code = (
-        "import os\n"
-        f"os.symlink({_lit(OUTSIDE_DIR)}, {_lit(link)})\n"
+        "from pathlib import Path\n"
+        f"Path({_lit(link)}).symlink_to({_lit(OUTSIDE_DIR)})\n"
         "print('linked')\n"
     )
     result = _run(executor, code)
@@ -172,9 +324,8 @@ def test_symlink_inside_workdir_is_still_allowed(executor):
     """白名单内的符号链接不能被误伤。"""
     code = (
         "from pathlib import Path\n"
-        "import os\n"
         "Path('_sandbox_link_target.txt').write_text('ok', encoding='utf-8')\n"
-        "os.symlink('_sandbox_link_target.txt', '_sandbox_link_alias.txt')\n"
+        "Path('_sandbox_link_alias.txt').symlink_to('_sandbox_link_target.txt')\n"
         "print(Path('_sandbox_link_alias.txt').read_text(encoding='utf-8'))\n"
     )
     result = _run(executor, code)
@@ -188,24 +339,19 @@ def test_symlink_inside_workdir_is_still_allowed(executor):
 
 
 def test_keyword_call_forms_are_still_guarded(executor):
-    """关键字传参不能绕过守卫：`open(file=...)`、`os.remove(path=...)` 等。
+    """关键字传参不能绕过守卫：`open(file=...)` 这类形式必须被拒绝。
 
     旧实现只按位置下标取路径，参数写在 kwargs 里时下标取不到，守卫形同虚设。
+    用户代码已无法 import os，os.* 的关键字形式对用户代码不可达，
+    但同一套参数绑定逻辑也覆盖内置 open。
     """
-    cases = {
-        "open": "open(file={p}, mode='w')\n",
-        "remove": "import os\nos.remove(path={p})\n",
-        "rename": "import os\nos.rename(src={p}, dst='moved.txt')\n",
-        "mkdir": "import os\nos.mkdir(path={p})\n",
-    }
     target = OUTSIDE_DIR / "_sandbox_denied_keyword.txt"
     target.write_text("keep me\n", encoding="utf-8")
     try:
-        for name, snippet in cases.items():
-            code = snippet.format(p=_lit(target))
-            result = _run(executor, code)
-            assert result["error"] is True, name
-            assert "PermissionError" in result["stderr"], (name, result["stderr"])
+        code = f"open(file={_lit(target)}, mode='w')\n"
+        result = _run(executor, code)
+        assert result["error"] is True
+        assert "PermissionError" in result["stderr"], result["stderr"]
         assert target.exists()
     finally:
         target.unlink(missing_ok=True)
@@ -265,81 +411,197 @@ def test_render_failure_is_reported_as_error(executor):
     assert "render boom" in result["stderr"]
 
 
-def test_os_open_with_bytes_path_keeps_filesystem_path_protocol(executor):
-    """bytes 路径不能先 str() 再打开：否则会创建名为 b'xxx' 的文件。
-
-    路径校验与底层打开必须使用同一个对象；``str(b"data.txt")`` 得到的是
-    ``"b'data.txt'"``，旧实现会把它当成真实文件名写到另一个文件里。
-    """
-    name = "_sandbox_bytes_path.txt"
-    target = Path(executor.working_dir) / name
-    target.unlink(missing_ok=True)
-    code = (
-        "import os\n"
-        f"fd = os.open({name!r}.encode(), os.O_WRONLY | os.O_CREAT)\n"
-        "os.write(fd, b'ok')\n"
-        "os.close(fd)\n"
-        "print('wrote')\n"
-    )
-    result = _run(executor, code)
-
-    assert result["error"] is False, result["stderr"]
-    assert target.read_text(encoding="utf-8") == "ok"
-    assert not (Path(executor.working_dir) / ("b'" + name + "'")).exists()
-
-
 def test_hardlink_to_readonly_asset_is_denied(executor):
     """硬链接与源文件共享 inode，给只读资产建链等于给出一个可写名字。
 
     因此 ``os.link`` 的 src 必须位于可写白名单内，不能只要求"可读"。
+    用户代码已无法 import os，此处验证导入被拒、链接不可创建。
     """
     link = Path(executor.working_dir) / "_sandbox_hardlink_os.py"
-    code = (
-        "import os\n"
-        f"os.link(os.__file__, {_lit(link)})\n"
-        "print('linked')\n"
-    )
+    code = "import os\nprint('imported')\n"
     result = _run(executor, code)
 
     assert result["error"] is True
-    assert "PermissionError" in result["stderr"]
+    assert "ImportError" in result["stderr"]
     assert not link.exists()
 
 
-def test_hardlink_inside_workdir_is_still_allowed(executor):
-    """可写目录内的硬链接不能误伤。"""
+def test_escape_vector_rewrite_name_import_blocked(executor):
+    """审查修复：改写 __name__ / 伪造 globals / 嵌套 exec 均绕不过导入守卫。
+
+    历史实现按 globals_dict 的 __name__ 沙箱标记区分调用方，用户代码
+    改写自身 __name__ 后 import os 即可拿到真实模块；现由命名空间级
+    __import__（_user_import）无条件校验。
+    """
+    for snippet in (
+        "__name__ = 'x'\nimport os\nprint('imported')\n",
+        "__name__ = 'x'\nfrom os import getcwd\nprint('imported')\n",
+        "__import__('os', {'__name__': '__sandbox_user_code__'})\nprint('imported')\n",
+        "exec('import os')\nprint('imported')\n",
+    ):
+        result = _run(executor, snippet)
+        assert result["error"] is True, snippet
+        assert "imported" not in result["stdout"], snippet
+
+
+def test_escape_vector_proxy_fn_attr_blocked(executor):
+    """审查修复：包装代理不暴露任何可读取的实例属性或真实函数。
+
+    C 级代理没有实例字典，经 object.__getattribute__ / int.__base__ 绕过
+    实例级 __getattribute__ 也只能得到 AttributeError；关键是取不到真实
+    函数与其 __self__ / __globals__（曾据此取回真实 builtins）。
+    """
+    for snippet in (
+        "v = int.__base__.__getattribute__(print, '_fn')\nprint('escaped', v.__self__)\n",
+        "v = object.__getattribute__(print, '_fn')\nprint('escaped', v.__self__)\n",
+        "v = int.__base__.__getattribute__(print, '__dict__')['_fn']\nprint('escaped', v.__self__)\n",
+        "v = object.__getattribute__(print, '__dict__')\nprint('escaped', v)\n",
+    ):
+        result = _run(executor, snippet)
+        assert result["error"] is True, snippet
+        assert "escaped" not in result["stdout"], snippet
+
+
+def test_common_exception_types_available(executor):
+    """审查修复（顺带回归）：图表代码常用异常类在白名单内可捕获。"""
+    result = _run(
+        executor,
+        "try:\n    1/0\nexcept ZeroDivisionError as e:\n    print('caught', type(e).__name__)\n",
+    )
+    assert result["error"] is False, result["stderr"]
+    assert "caught ZeroDivisionError" in result["stdout"]
+
+
+def test_class_reflection_bypass_yields_clean_forwarder(executor):
+    """Ryan#1：绕过代理元类（int.__class__.__getattribute__）后只能拿到干净转发函数。
+
+    转发函数 __closure__ 恒为 None，__globals__ 仅含 C 级函数，不含真实
+    目标函数、_fn、_orig_open 等 worker 引用；C 级函数无 __globals__/__closure__。
+    """
     code = (
-        "import os\n"
-        "open('_sandbox_hardlink_src.txt', 'w').write('ok')\n"
-        "os.link('_sandbox_hardlink_src.txt', '_sandbox_hardlink_dst.txt')\n"
-        "print(open('_sandbox_hardlink_dst.txt').read())\n"
+        "m = int.__class__.__getattribute__(type(print), '__call__')\n"
+        "print(m.__closure__ is None)\n"
+        "print(sorted(k for k in m.__globals__ if not k.startswith('__')))\n"
+        "cf = m.__globals__['_cf']\n"
+        "print(getattr(cf, '__closure__', None), getattr(cf, '__globals__', None))\n"
+        "mg = int.__class__.__getattribute__(type(os), '__getattribute__')\n"
+        "print(mg.__closure__ is None)\n"
+        "print(sorted(k for k in mg.__globals__ if not k.startswith('__')))\n"
     )
     result = _run(executor, code)
-
-    if result["error"] is True and "WinError" in result["stderr"]:
-        pytest.skip("filesystem cannot create hard links")
     assert result["error"] is False, result["stderr"]
-    assert "ok" in result["stdout"]
+    assert "True" in result["stdout"]
+    # 转发层 globals 仅含 C 级函数与转发函数自身：call 转发器是
+    # ['_cf', '_proxy_call']，attr 转发器是 ['_cf', '_cls', '_proxy_getattr']
+    assert "['_cf', '_proxy_call']" in result["stdout"]
+    assert "['_cf', '_cls', '_proxy_getattr']" in result["stdout"]
+    assert "_fn" not in result["stdout"]
+    assert "_orig_open" not in result["stdout"]
+    assert "_values" not in result["stdout"]
 
 
-def test_remove_acts_on_symlink_entry_not_its_target(executor):
-    """删除类操作作用于目录项本身，不能因为目标在白名单外就改成删目标。"""
-    secret = OUTSIDE_DIR / "_sandbox_remove_target.txt"
-    link = Path(executor.working_dir) / "_sandbox_remove_link"
-    secret.write_text("keep me\n", encoding="utf-8")
-    try:
-        os.symlink(str(OUTSIDE_DIR), str(link), target_is_directory=True)
-    except (OSError, NotImplementedError) as exc:  # pragma: no cover - 环境不支持
-        secret.unlink(missing_ok=True)
-        pytest.skip(f"cannot create symlink: {exc}")
-    try:
-        code = "import os\nos.remove('_sandbox_remove_link')\nprint('removed')\n"
-        result = _run(executor, code)
+def test_proxy_exception_frames_expose_no_sensitive_globals(executor):
+    """Ryan#2：代理调用抛出的异常，其 traceback 帧不含 worker 全局或真实 builtins。
 
-        assert result["error"] is False, result["stderr"]
-        assert not link.exists()
-        assert secret.exists()
-    finally:
-        link.unlink(missing_ok=True)
-        secret.unlink(missing_ok=True)
+    帧的 f_globals 只允许是用户命名空间或仅含 C 级函数的转发层字典；
+    f_builtins 不得是解释器真实 builtins（否则可取回真实 eval）。
+    """
+    code = (
+        "try:\n"
+        "    open('/nonexistent_outside/secret.txt')\n"
+        "except Exception as e:\n"
+        "    tb = e.__traceback__\n"
+        "    while tb is not None:\n"
+        "        g = tb.tb_frame.f_globals\n"
+        "        if '_orig_open' in g or '_SANDBOX_RUNTIME' in g or '_user_import' in g:\n"
+        "            print('LEAKED-GLOBALS')\n"
+        "        b = tb.tb_frame.f_builtins\n"
+        "        ev = b.get('eval') if hasattr(b, 'get') else None\n"
+        "        ev_self = None\n"
+        "        if ev is not None:\n"
+        "            try:\n"
+        "                ev_self = getattr(ev, '__self__', None)\n"
+        "            except Exception:\n"
+        "                ev_self = None\n"
+        "        if ev_self is not None:\n"
+        "            print('LEAKED-BUILTINS')\n"
+        "        tb = tb.tb_next\n"
+        "print('SAFE')\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "LEAKED" not in result["stdout"]
+    assert "SAFE" in result["stdout"]
+
+
+def test_pathlib_globals_expose_no_real_sys(executor):
+    """bot#207690317：pathlib 不得成为返回真实 sys / os 的对象图通道。
+
+    Path.write_text.__globals__['sys'] 必须是 shim（帧回溯受边界守卫约束），
+    ['os'] 的 sys 引用同样不得是真实 sys 模块。
+    """
+    code = (
+        "from pathlib import Path\n"
+        "g = Path.write_text.__globals__\n"
+        "s = g.get('sys')\n"
+        "o = g.get('os')\n"
+        "print('refs', s is not None, o is not None)\n"
+        "print('os-sys', o.sys is not None)\n"
+        "f = s._getframe(0)\n"
+        "print('own-frame-clean', '_orig_open' not in f.f_globals)\n"
+        "try:\n"
+        "    f2 = s._getframe(1)\n"
+        "    g2 = f2.f_globals\n"
+        "    print('WALKED-CLEAN', isinstance(g2, dict) and '_orig_open' not in g2)\n"
+        "except Exception as e:\n"
+        "    print('walk-blocked', type(e).__name__)\n"
+        "try:\n"
+        "    f3 = o.sys._getframe(0)\n"
+        "    print('own2-clean', '_orig_open' not in f3.f_globals)\n"
+        "except Exception as e:\n"
+        "    print('own2-blocked', type(e).__name__)\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "refs True True" in result["stdout"]
+    assert "os-sys True" in result["stdout"]
+    assert "own-frame-clean True" in result["stdout"]
+    # 帧回溯要么被守卫拒绝，要么返回的帧不含 worker 敏感全局：
+    # depth 1 是 exec 边界帧（用户命名空间本身），不视为泄漏
+    assert ("walk-blocked" in result["stdout"]) or ("WALKED-CLEAN True" in result["stdout"])
+    assert "own2-clean True" in result["stdout"]
+    assert "_orig_open" not in result["stdout"]
+
+
+def test_sys_shim_blocks_trace_and_profile(executor):
+    """帧观察入口 settrace/setprofile 必须被禁用，防止 trace 函数读取帧 globals。"""
+    code = (
+        "from pathlib import Path\n"
+        "s = Path.write_text.__globals__.get('sys')\n"
+        "for name in ('settrace', 'setprofile'):\n"
+        "    try:\n"
+        "        getattr(s, name)(lambda *a: None)\n"
+        "        print('ALLOWED', name)\n"
+        "    except PermissionError:\n"
+        "        print('BLOCKED', name)\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "BLOCKED settrace" in result["stdout"]
+    assert "BLOCKED setprofile" in result["stdout"]
+    assert "ALLOWED" not in result["stdout"]
+
+
+def test_trusted_runtime_frame_access_still_works(executor):
+    """受信任库运行时的 sys._getframe / 栈回溯不受守卫误伤（chart 渲染路径可用）。"""
+    code = (
+        "import warnings\n"
+        "warnings.warn('hello', stacklevel=2)\n"
+        "import math\n"
+        "print('warned', math.floor(1.9))\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "warned 1" in result["stdout"]
+
 
