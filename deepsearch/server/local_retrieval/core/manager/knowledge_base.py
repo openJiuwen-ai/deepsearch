@@ -712,7 +712,35 @@ async def knowledge_base_delete(req: KnowledgeBaseGet) -> ResponseModel:
     )
 
     # 4. 删除本地知识库文件
-    kb_storage_path = _get_storage_path(req.space_id, req.kb_id)
+    try:
+        kb_storage_path = _get_storage_path(req.space_id, req.kb_id)
+    except ValueError as e:
+        logger.warning(
+            "[KB_DELETE] Rejected invalid storage identifier - Space: %s, KB: %s, Error: %s",
+            req.space_id, req.kb_id, e,
+        )
+        return ResponseModel(code=status.HTTP_400_BAD_REQUEST, message=str(e))
+
+    # 删除前安全校验必须放在下方宽泛 except 兜底之外：校验失败（路径逃逸/符号链接）
+    # 直接返回 400 并中止，不得被吞成「删除成功」后继续删除索引。
+    if kb_storage_path.exists():
+        try:
+            _ensure_within_kb_storage(kb_storage_path)
+        except ValueError as e:
+            logger.warning(
+                "[KB_DELETE] Rejected storage path outside knowledge base root - Path: %s, Error: %s",
+                kb_storage_path, e,
+            )
+            return ResponseModel(code=status.HTTP_400_BAD_REQUEST, message=str(e))
+        if (_kb_storage_root() / req.space_id / req.kb_id).is_symlink():
+            logger.warning(
+                "[KB_DELETE] Rejected symbolic link storage path - Path: %s", kb_storage_path
+            )
+            return ResponseModel(
+                code=status.HTTP_400_BAD_REQUEST,
+                message="Knowledge base storage path is a symbolic link",
+            )
+
     try:
         if kb_storage_path.exists():
             # 删除整个知识库目录及其所有内容
@@ -838,13 +866,47 @@ def knowledge_base_update(req: KnowledgeBaseUpdateRequest) -> ResponseModel:
     )
 
 
-def _get_storage_path(space_id: str, kb_id: str) -> Path:
-    """获取知识库文件存储路径"""
-    # 获取后端目录的绝对路径
+# 知识库存储标识符白名单：仅字母/数字/下划线/连字符，长度 1-64。
+# 拒绝 / \ .. . 绝对路径与空字节等，防止 space_id/kb_id 进入文件系统路径
+# 造成目录穿越（任意目录写入 / rmtree 删除）。
+STORAGE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _validate_storage_identifier(value: str, name: str) -> str:
+    """校验 space_id/kb_id 格式；不合法时抛出 ValueError（fail-closed）。"""
+    if not isinstance(value, str) or not STORAGE_ID_PATTERN.fullmatch(value):
+        raise ValueError(
+            f"Invalid {name}: only [A-Za-z0-9_-] characters with length 1-64 are allowed"
+        )
+    return value
+
+
+def _kb_storage_root() -> Path:
+    """知识库文件存储根目录。"""
     backend_dir = Path(__file__).resolve().parent.parent.parent.parent.parent
-    storage_path = backend_dir / "data" / "knowledge_base" / space_id / kb_id
-    storage_path.mkdir(parents=True, exist_ok=True)
-    return storage_path
+    return backend_dir / "data" / "knowledge_base"
+
+
+def _ensure_within_kb_storage(storage_path: Path) -> Path:
+    """解析真实路径并确认其位于知识库存储根之内，防止穿越/符号链接逃逸。"""
+    root = _kb_storage_root().resolve()
+    resolved = Path(storage_path).resolve()
+    if not resolved.is_relative_to(root):
+        logger.warning(
+            "[KB_STORAGE] Storage path escapes the knowledge base root: %s", storage_path
+        )
+        raise ValueError("Invalid knowledge base storage path")
+    return resolved
+
+
+def _get_storage_path(space_id: str, kb_id: str) -> Path:
+    """获取知识库文件存储路径（先校验标识符与包含关系，再创建目录）"""
+    _validate_storage_identifier(space_id, "space_id")
+    _validate_storage_identifier(kb_id, "kb_id")
+    storage_path = _kb_storage_root() / space_id / kb_id
+    resolved = _ensure_within_kb_storage(storage_path)
+    resolved.mkdir(parents=True, exist_ok=True)
+    return resolved
 
 
 def _validate_upload_document_id(doc_id: str) -> str:
@@ -1939,7 +2001,14 @@ async def document_upload(
                 )
 
     # 3. 获取存储路径。Do this only after client document IDs have been validated.
-    storage_path = _get_storage_path(space_id, kb_id)
+    try:
+        storage_path = _get_storage_path(space_id, kb_id)
+    except ValueError as e:
+        logger.warning(
+            "[DOC_UPLOAD] Rejected invalid storage identifier - Space: %s, KB: %s, Error: %s",
+            space_id, kb_id, e,
+        )
+        return ResponseModel(code=status.HTTP_400_BAD_REQUEST, message=str(e))
 
     # 4. 允许的文件类型
     allowed_file_extensions = {".pdf", ".doc", ".docx", ".txt", ".md"}
