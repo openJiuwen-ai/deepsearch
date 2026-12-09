@@ -21,6 +21,7 @@
 import hmac
 import logging
 import os
+from email.message import Message
 from typing import Annotated, Optional
 
 from fastapi import Header, HTTPException, Request, status
@@ -111,6 +112,14 @@ async def _extract_space_ids(request: Request) -> list[str]:
     防止以白名单 query 参数掩护越权 body 的跨租户绕过。
     同时按 ``Content-Type`` 分流请求体解析，避免对 multipart 文件上传
     无条件调用 ``request.json()`` 造成整份上传数据在内存中冗余缓冲。
+
+    JSON 判定必须与 FastAPI 的 body 解析行为完全对齐（fastapi/routing.py
+    的 get_request_handler）：**缺失 ``Content-Type`` 头（或空值）时
+    FastAPI 仍会按 JSON 解析请求体并绑定到 Pydantic 模型**。这里若仅对
+    JSON Content-Type 解析 body，无 Content-Type 的 JSON 请求体就会完全
+    绕过 space_id 白名单校验（端点照常以越权 space_id 执行，已实测复现）。
+    判定复用 ``email.message.Message`` 的 get_content_maintype /
+    get_content_subtype 逻辑，与 FastAPI 同源。
     """
     found: list[str] = []
 
@@ -121,8 +130,18 @@ async def _extract_space_ids(request: Request) -> list[str]:
         for val in request.query_params.getlist("space_id"):
             found.extend(_collect_str_values(val))
 
-    content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-    if content_type in ("application/json", "text/json") or content_type.endswith("+json"):
+    content_type_value = request.headers.get("content-type")
+    if not content_type_value:
+        # 与 FastAPI 对齐：缺失 Content-Type 头时同样按 JSON 尝试解析
+        is_json_body = True
+    else:
+        parsed = Message()
+        parsed["content-type"] = content_type_value
+        is_json_body = parsed.get_content_maintype() == "application" and (
+            parsed.get_content_subtype() == "json"
+            or parsed.get_content_subtype().endswith("+json")
+        )
+    if is_json_body:
         try:
             payload = await request.json()
         except ValueError as exc:
@@ -130,15 +149,17 @@ async def _extract_space_ids(request: Request) -> list[str]:
             payload = None
         if isinstance(payload, dict):
             found.extend(_collect_str_values(payload.get("space_id")))
-    elif content_type in ("multipart/form-data", "application/x-www-form-urlencoded"):
-        try:
-            form = await request.form()
-        except Exception as exc:
-            logger.debug("[AUTH] Failed to parse form body when extracting space_id: %s", exc)
-            form = None
-        if form is not None:
-            for val in form.getlist("space_id"):
-                found.extend(_collect_str_values(val))
+    elif content_type_value:
+        content_type = content_type_value.split(";", 1)[0].strip().lower()
+        if content_type in ("multipart/form-data", "application/x-www-form-urlencoded"):
+            try:
+                form = await request.form()
+            except Exception as exc:
+                logger.debug("[AUTH] Failed to parse form body when extracting space_id: %s", exc)
+                form = None
+            if form is not None:
+                for val in form.getlist("space_id"):
+                    found.extend(_collect_str_values(val))
 
     return found
 

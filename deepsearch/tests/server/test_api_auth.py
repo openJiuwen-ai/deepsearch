@@ -99,6 +99,42 @@ def test_require_authorized_space_conflicting_allowed_spaces_rejected(monkeypatc
     assert resp.status_code == 404
 
 
+def test_missing_content_type_json_body_still_checked(monkeypatch):
+    """无 Content-Type 头（或空值）+ JSON body 必须仍走 space_id 白名单校验。
+
+    FastAPI 对缺失 Content-Type 的请求仍会 request.json() 解析 body 并
+    绑定 Pydantic 模型；校验依赖若仅在 JSON Content-Type 下解析 body，
+    无 Content-Type 的 JSON 请求体将完全绕过白名单（端点以越权 space_id
+    正常执行）。JSON 判定须与 FastAPI 的 body 解析判定同源对齐。
+    """
+    monkeypatch.delenv(API_TOKEN_ENV, raising=False)
+    monkeypatch.setenv(ALLOWED_SPACES_ENV, "space_a")
+    client = TestClient(_build_test_app())
+
+    # 缺失 Content-Type 头 + 越权 JSON body → 404
+    resp_no_ct = client.post("/api/test/json", content='{"space_id":"space_b"}')
+    assert resp_no_ct.status_code == 404
+
+    # Content-Type 空值 + 越权 JSON body → 404
+    resp_empty_ct = client.post(
+        "/api/test/json",
+        content='{"space_id":"space_b"}',
+        headers={"Content-Type": ""},
+    )
+    assert resp_empty_ct.status_code == 404
+
+    # 对照：缺失 Content-Type + 白名单内 body 正常放行
+    resp_ok = client.post("/api/test/json", content='{"space_id":"space_a"}')
+    assert resp_ok.status_code == 200
+
+    # 对照：缺失 Content-Type + JSON body 越权值同时出现在 query（掩护）→ 404
+    resp_shadowed = client.post(
+        "/api/test/json?space_id=space_a",
+        content='{"space_id":"space_b"}',
+    )
+    assert resp_shadowed.status_code == 404
+
+
 def test_validate_bind_security(monkeypatch):
     monkeypatch.delenv(API_TOKEN_ENV, raising=False)
     validate_bind_security("127.0.0.1")
