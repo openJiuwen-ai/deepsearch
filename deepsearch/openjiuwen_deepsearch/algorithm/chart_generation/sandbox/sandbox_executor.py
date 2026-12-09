@@ -144,11 +144,15 @@ RESTRICTED_MODULES = frozenset(
         "_ctypes",           # ctypes 的 C 实现层
         # 导入机制自身：_frozen_importlib* 豁免模块字典清洗（清洗会打断
         # 受信任库的模块加载），其模块字典内含真实 sys 引用，一旦可达即
-        # 完整逃逸；必须在导入入口一并禁入。
+        # 完整逃逸；importlib 顶层包把冻结导入器绑定为 _bootstrap/
+        # _bootstrap_external 属性，且其子模块（machinery）暴露的
+        # BuiltinImporter/PathFinder 等 finder 类方法的 __globals__ 即上
+        # 述豁免模块字典——按顶层名前缀匹配一并禁入（检视意见 P2-a，
+        # 实测 import importlib 后 importlib._bootstrap.__dict__['sys']
+        # 即真实 sys）。
         "_frozen_importlib",
         "_frozen_importlib_external",
-        "importlib._bootstrap",
-        "importlib._bootstrap_external",
+        "importlib",
     }
 )
 
@@ -555,21 +559,30 @@ def _deny_restricted_module(name):
 # open、真实 builtins 等敏感引用。预加载的第三方库内部仍会自由使用
 # os/sys/io，因此该限制只对用户代码生效——调用方按调用帧的全局字典
 # 对象身份判定（见 _caller_is_user_code），不依据可被用户任意伪造的
-# globals 参数或 __name__ 标记。
-_USER_EXTRA_RESTRICTED = frozenset({"os", "sys", "io", "_io", "__main__"})
+# globals 参数或 __name__ 标记。importlib 顶层包把冻结导入器绑定为
+# _bootstrap/_bootstrap_external 属性（内含真实 sys），同样禁入。
+_USER_EXTRA_RESTRICTED = frozenset({"os", "sys", "io", "_io", "__main__", "importlib"})
 _INJECTED_SAFE_TOP_MODULES = frozenset({"json", "math", "re", "matplotlib", "numpy", "pandas", "seaborn"})
 _SANDBOX_USER_MARKER = "__sandbox_user_code__"
 _SANDBOX_RUNTIME = {}
 
 # 守卫链上以 worker 全局为 f_globals 的帧名：这些函数是沙箱守卫自身的调用
-# 中间层（C 回调 _dispatch 与 _safe_import → _check_user_import 守卫链），
-# 身份判定时必须跳过，不能视为"worker 自身代码调用方"。用户无法伪造这些
-# 帧进行绕过：用户帧的 f_globals 恒为 _exec_namespace（对象身份先于帧名
-# 判定），用户也没有任何途径创建 f_globals 为 worker 全局的帧。
+# 中间层（C 回调 _dispatch、_safe_import → _check_user_import 守卫链、
+# modules 视图的 base 访问入口），身份判定时必须跳过，不能视为"worker
+# 自身代码调用方"。用户无法伪造这些帧进行绕过：用户帧的 f_globals 恒为
+# _exec_namespace（对象身份先于帧名判定），用户也没有任何途径创建
+# f_globals 为 worker 全局的帧。
 _GUARD_WORKER_FRAME_NAMES = frozenset({
     "_caller_is_user_code", "_check_user_import",
     "_safe_import", "_safe_import_module", "_dispatch",
+    "_view_base_getitem", "_view_base_get", "_view_base_contains",
+    "_view_base_setitem", "_view_base_delitem", "_view_base_keys",
+    "_view_base_len",
 })
+
+# 守卫类定义所在的隔离 exec 命名空间（f_globals 为这些 dict 的帧都是守卫
+# 自身的方法帧，判定时跳过）。在各自定义处注册。
+_SANDBOX_GUARD_NAMESPACES = []
 
 
 def _caller_is_user_code():
@@ -586,13 +599,12 @@ def _caller_is_user_code():
     - ``f_globals`` 为用户 exec 命名空间（对象身份）→ 用户代码；
     - 守卫链帧（``_safe_import`` → ``_check_user_import`` 的 worker 全局帧、
       C 回调 ``_dispatch`` 帧）、C 级代理转发帧（``_proxy_call`` /
-      ``_proxy_getattr`` / 代理元类）与 ``_SafeModulesDict`` 方法帧只是守卫
+      ``_proxy_getattr`` / 代理元类）与守卫隔离命名空间的方法帧只是守卫
       / 代理内部转发，跳过后继续向外；
     - 第一个其余帧即真实调用方（受信任库 / worker 引导代码）→ 非用户。
     """
     _exec_ns = _SANDBOX_RUNTIME.get("exec_namespace")
     _worker_globals = globals()
-    _guard_ns = _safe_modules_dict_globals
     f = _REAL_GETFRAME(1)
     while f is not None:
         g = f.f_globals
@@ -607,8 +619,8 @@ def _caller_is_user_code():
         if g in _PROXY_FORWARDER_GLOBALS:
             f = f.f_back
             continue
-        if g is _guard_ns:
-            # _SafeModulesDict 的方法帧（__getitem__/get/__contains__/__setitem__）
+        if any(g is _ns for _ns in _SANDBOX_GUARD_NAMESPACES):
+            # _SafeModulesDict / modules 视图等守卫类的方法帧
             f = f.f_back
             continue
         return False
@@ -771,19 +783,27 @@ _safe_modules_dict_globals = {
     "str": str,
     "_restricted": _restricted,
     "_deny": _make_opaque_callable(_deny_module_access),
-    "_is_user_reader": _caller_is_user_code,
+    # 必须经 C 级代理注入：_caller_is_user_code 是 worker 顶层函数，其
+    # __globals__ 即 worker 模块字典（含 _orig_open/_REAL_SYS 等），裸注入
+    # 会把 worker 全局挂进本应无 worker 引用的命名空间——用户经
+    # type(m).__getitem__.__globals__['_is_user_reader'].__globals__ 即可
+    # 回溯 worker 全局完成逃逸（检视意见 P1-a，实测复现）。包装后调用链
+    # 多出的 _dispatch/_proxy_call 帧已分别在 _GUARD_WORKER_FRAME_NAMES 与
+    # _PROXY_FORWARDER_GLOBALS 中跳过，判定语义不变。
+    "_is_user_reader": _make_opaque_callable(_caller_is_user_code),
     # shim 经 _sanitize_module_dict 注入到所有真实模块字典，用户可从任意
-    # 模块字典的 sys 引用拿到 shim.modules（即本注册表原对象）。除
-    # _restricted 外，以下条目对用户读者也必须拦截——它们要么未参与字典
-    # 清洗（豁免），要么本身即逃逸起点：os/sys/io 的 __spec__/__loader__
-    # 元属性可回溯到含真实 sys 的模块字典；_frozen_importlib* 完全豁免
-    # 清洗。对库读者（非用户身份帧）这些条目正常放行，不影响渲染路径。
+    # 模块字典的 sys 引用拿到 shim.modules。除 _restricted 外，以下条目对
+    # 用户读者也必须拦截——它们要么未参与字典清洗（豁免），要么本身即
+    # 逃逸起点：os/sys/io 的 __spec__/__loader__ 元属性可回溯到含真实 sys
+    # 的模块字典；_frozen_importlib* 完全豁免清洗。对库读者（非用户身份
+    # 帧）这些条目正常放行，不影响渲染路径。
     "_extra_blocked": frozenset({
-        "os", "sys", "io", "_io", "__main__",
+        "os", "sys", "io", "_io", "__main__", "importlib",
         "_frozen_importlib", "_frozen_importlib_external",
         "importlib._bootstrap", "importlib._bootstrap_external",
     }),
 }
+_SANDBOX_GUARD_NAMESPACES.append(_safe_modules_dict_globals)
 exec(
     """
 def _is_restricted_name(name):
@@ -820,6 +840,11 @@ class _SafeModulesDict(dict):
         if self._blocked(key) and _is_user_reader():
             _deny(key)
         dict.__setitem__(self, key, value)
+
+    def __delitem__(self, key):
+        if self._blocked(key) and _is_user_reader():
+            _deny(key)
+        dict.__delitem__(self, key)
 """,
     _safe_modules_dict_globals,
 )
@@ -829,10 +854,108 @@ _SafeModulesDict = _safe_modules_dict_globals["_SafeModulesDict"]
 _safe_modules = _SafeModulesDict(sys.modules)
 sys.modules = _safe_modules
 
+# ── modules 只读受控视图（检视意见 P1-b 修复）────────────────────
+# 上述 _SafeModulesDict 是 dict 子类：把实例本体交给用户时，继承自 dict 的
+# 方法（dict.get(m,'sys')、m.copy()、dict.items(m)、m.update(...) 等）全部
+# 绕过被重写的四个方法，用户可经 m.copy()['sys'] 取回真实 sys（实测复现，
+# 真实 sys.path 可 append 注入自写模块后经顶层 import io 取真实 io 完成逃
+# 逸）。修复：用户经 shim.modules 拿到的是非 dict 的受控视图——实例
+# __slots__ 为空、无 copy/items/values/update/setdefault/pop 等基类方法，
+# 全部读写转发到注册表本体（本体方法内的读者身份判定继续生效）。视图类
+# 同样 exec 在无 worker 引用的隔离命名空间；对注册表本体的访问一律经
+# opaque 包装的入口（闭包持有本体，用户不可达），用户直接调用这些入口
+# 也会被本体的读者判定拦截。用户可经 type(view).__getitem__.__globals__
+# 拿到本隔离命名空间——其中仅含 opaque 代理与数据，无可回溯引用。
+def _view_base_getitem(key):
+    return _safe_modules[key]
+
+
+def _view_base_get(key, default=None):
+    return _safe_modules.get(key, default)
+
+
+def _view_base_contains(key):
+    return key in _safe_modules
+
+
+def _view_base_setitem(key, value):
+    _safe_modules[key] = value
+
+
+def _view_base_delitem(key):
+    del _safe_modules[key]
+
+
+def _view_base_keys():
+    return list(_safe_modules.keys())
+
+
+def _view_base_len():
+    return len(_safe_modules)
+
+
+_shim_view_globals = {
+    "__builtins__": {
+        "__build_class__": __build_class__,
+        "object": object,
+        "len": len,
+        "iter": iter,
+        "list": list,
+    },
+    "__name__": "sandbox_proxy",
+    "_base_getitem": _make_opaque_callable(_view_base_getitem),
+    "_base_get": _make_opaque_callable(_view_base_get),
+    "_base_contains": _make_opaque_callable(_view_base_contains),
+    "_base_setitem": _make_opaque_callable(_view_base_setitem),
+    "_base_delitem": _make_opaque_callable(_view_base_delitem),
+    "_base_keys": _make_opaque_callable(_view_base_keys),
+    "_base_len": _make_opaque_callable(_view_base_len),
+}
+_SANDBOX_GUARD_NAMESPACES.append(_shim_view_globals)
+exec(
+    """
+class _ShimModulesView(object):
+    \"\"\"sys.modules 的受控视图：非 dict，无基类方法绕过面，读写穿透注册表\"\"\"
+
+    __slots__ = ()
+
+    def __getitem__(self, key):
+        return _base_getitem(key)
+
+    def get(self, key, default=None):
+        return _base_get(key, default)
+
+    def __contains__(self, key):
+        return _base_contains(key)
+
+    def __setitem__(self, key, value):
+        _base_setitem(key, value)
+
+    def __delitem__(self, key):
+        _base_delitem(key)
+
+    def keys(self):
+        return _base_keys()
+
+    def __iter__(self):
+        return iter(_base_keys())
+
+    def __len__(self):
+        return _base_len()
+
+    def __repr__(self):
+        return "<sandbox-safe sys.modules view>"
+""",
+    _shim_view_globals,
+)
+_ShimModulesView = _shim_view_globals["_ShimModulesView"]
+_MODULES_VIEW = _ShimModulesView()
+
 # 清理临时变量，防止用户代码通过 inspect.getsource() 等方式访问
+# （_safe_modules 注册表本体保留引用：视图与守卫入口经闭包访问，用户不可达）
 del _dangerous_loaded_modules
 del _SafeModulesDict
-del _safe_modules
+del _ShimModulesView
 
 # ── Preloaded modules security encapsulation ───────────────────────
 # 预加载模块在安全限制激活前加载，可能包含危险的入口点。
@@ -1520,8 +1643,8 @@ def _build_sys_shim():
       importlib 的 finder 类与实例，其方法的 ``__globals__`` 即豁免清洗的
       _bootstrap_external 模块字典（内含真实 sys），因此只暴露空容器——
       真实导入路径解析由导入机制经真实 sys 完成，不受副本影响；
-    - modules 直接暴露 ``_SafeModulesDict`` 注册表本体，敏感条目的读写
-      由其读者身份判定拦截（见 _safe_modules_dict_globals 注释）。
+    - modules 暴露非 dict 的受控视图（全部读写转发到注册表本体并经其
+      读者身份判定拦截敏感条目），dict 子类本体的基类方法绕过面不存在；
     """
     _values = {
         "argv": list(sys.argv),
@@ -1551,7 +1674,10 @@ def _build_sys_shim():
         "platlibdir": getattr(sys, "platlibdir", ""),
         "thread_info": getattr(sys, "thread_info", None),
         "_xoptions": dict(getattr(sys, "_xoptions", {})),
-        "modules": sys.modules,
+        # 非 dict 受控视图：dict 子类本体会被用户经 dict.get(m,'sys') /
+        # m.copy() / dict.items(m) 等基类方法绕过读者拦截（检视意见，实测
+        # 复现），视图的全部读写转发到注册表本体并经其读者判定。
+        "modules": _MODULES_VIEW,
         # 只读副本：用户可 append 工作目录后 import 自写 .py（写白名单允许
         # 写工作目录），自写模块顶层走真实 builtins 的 __import__，导入即逃逸。
         "path": list(sys.path),
@@ -1598,22 +1724,38 @@ _BLOCKING_MODULE_SHIM = _make_value_proxy({})
 
 # 模块字典中指向这些受限模块的引用一律替换为全阻断代理；
 # threading 为渲染路径所需（matplotlib 字体缓存），保留真实模块。
+# _frozen_importlib* 豁免清洗但内含真实 sys（检视意见 P2-a：importlib
+# 把冻结导入器绑定为属性，模块字典中的引用同样可达逃逸起点），纳入阻断。
 _DICT_BLOCK_TOPS = frozenset({
     "subprocess", "shutil", "ctypes", "socket", "multiprocessing", "tempfile",
     "signal", "pty", "pexpect", "paramiko", "webbrowser", "telnetlib", "poplib",
     "imaplib", "nntplib", "ftplib", "smtplib", "http", "xmlrpc", "pickle",
     "shelve", "marshal", "gc", "dis", "urllib",
+    "_frozen_importlib", "_frozen_importlib_external",
 })
 _DICT_BLOCK_FULL = frozenset({"urllib.request", "importlib.util"})
 
 
 def _sanitize_module_dict(_mod):
-    """清理单个模块字典：真实 sys 引用换为 shim，受限模块引用换为阻断代理。"""
+    """清理单个模块字典：真实 sys 引用换为 shim，受限模块引用换为阻断代理，
+    __spec__/__loader__ 剥离 loader 引用。"""
     _d = getattr(_mod, "__dict__", None)
     if not isinstance(_d, dict):
         return
     for _attr in list(_d.keys()):
         _val = _d[_attr]
+        if _attr in ("__spec__", "__loader__"):
+            # loader 类定义在豁免清洗的 frozen 模块（_bootstrap/_bootstrap_external）
+            # 中，其方法 __globals__ 含真实 sys（实测 logging.__spec__.loader
+            # 路径可达）——剥离 loader 引用，spec 的 name/origin 等数据保留。
+            if _attr == "__spec__" and _val is not None and hasattr(_val, "loader"):
+                try:
+                    _val.loader = None
+                    continue
+                except Exception:
+                    pass
+            _d[_attr] = None
+            continue
         if _val is _REAL_SYS:
             _d[_attr] = _SYS_SHIM
         elif isinstance(_val, type(sys)):

@@ -4,6 +4,7 @@
 
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 import pytest
 
 from server.core.api_auth import (
@@ -133,6 +134,53 @@ def test_missing_content_type_json_body_still_checked(monkeypatch):
         content='{"space_id":"space_b"}',
     )
     assert resp_shadowed.status_code == 404
+
+
+def test_non_ascii_content_type_does_not_raise():
+    """含非 ASCII 字节（obs-text）的 Content-Type 不得抛异常（500），语义可预期。
+
+    Starlette 的 header 值经 latin-1 解码可含 0x80-0xFF 字节。Python 3.12+
+    的 email.message 对非 ASCII header 值不再抛 UnicodeEncodeError（走
+    backslashreplace），get_content_subtype 返回原值、不匹配 JSON → 正常
+    判定为非 JSON body；Python 3.11 及以下按 ascii 编码会抛
+    UnicodeEncodeError——实现中以 try/except (UnicodeError, ValueError)
+    fail-closed（仍按 JSON 尝试解析 body，越权 space_id 照常被拦），两种
+    版本行为均不抛异常、不产生 500。直接构造 ASGI scope 测试（httpx 客户
+    端侧会先拒绝非 ASCII header 值，无法经由 TestClient 构造该场景）。
+    """
+    import asyncio
+
+    from server.core.api_auth import _extract_space_ids
+
+    async def _extract(header_value: bytes, body: bytes) -> list:
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        request = Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/test/json",
+                "root_path": "",
+                "query_string": b"",
+                "server": ("testserver", 80),
+                "client": ("testclient", 123),
+                "headers": [(b"content-type", header_value)] if header_value else [],
+            },
+            receive=receive,
+        )
+        return await _extract_space_ids(request)
+
+    # 非 ASCII（latin-1 obs-text）Content-Type：不抛异常（修复前 Python 3.11
+    # 及以下会 UnicodeEncodeError 冒泡成 500）
+    ids = asyncio.run(_extract(b"application/js\xf6n", b'{"space_id":"space_b"}'))
+    assert isinstance(ids, list)
+
+    # 缺失 Content-Type + 越权 JSON body（既有对齐行为复核）
+    ids_missing = asyncio.run(_extract(None, b'{"space_id":"space_b"}'))
+    assert ids_missing == ["space_b"]
 
 
 def test_validate_bind_security(monkeypatch):

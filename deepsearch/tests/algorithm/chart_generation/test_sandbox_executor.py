@@ -734,11 +734,11 @@ def test_fake_globals_import_via_real_builtins_blocked(executor):
 
 
 def test_sys_shim_hooks_and_modules_converged(executor):
-    """shim 的 hooks 必须不透明包装；modules 对用户读者拦截敏感条目。
+    """shim 的 hooks 必须不透明包装；modules 视图对用户读者拦截敏感条目。
 
-    excepthook 等 builtin 钩子的 __self__ 即真实 sys 模块；shim.modules 直接
-    暴露注册表本体，sys/os/io/_frozen_importlib* 等条目对用户读者必须拦截
-    （含改写 __name__='importlib.x' 的旧 _machinery_ok 放行路径）。
+    excepthook 等 builtin 钩子的 __self__ 即真实 sys 模块；shim.modules 是
+    非 dict 受控视图，sys/os/io/importlib/_frozen_importlib* 等条目对用户
+    读者必须拦截（含改写 __name__='importlib.x' 的旧 _machinery_ok 放行路径）。
     """
     code = (
         "import logging\n"
@@ -752,7 +752,7 @@ def test_sys_shim_hooks_and_modules_converged(executor):
         "m = shim.modules\n"
         "real = __name__\n"
         "__name__ = 'importlib.x'\n"
-        "for _k in ('sys', 'os', 'io', '_frozen_importlib', '_frozen_importlib_external', '__main__'):\n"
+        "for _k in ('sys', 'os', 'io', '_frozen_importlib', '_frozen_importlib_external', '__main__', 'importlib'):\n"
         "    try:\n"
         "        m[_k]\n"
         "        out.append('LEAK-' + _k)\n"
@@ -767,8 +767,113 @@ def test_sys_shim_hooks_and_modules_converged(executor):
     assert result["error"] is False, result["stderr"]
     assert "LEAK" not in result["stdout"], result["stdout"]
     assert "DENIED-hook" in result["stdout"]
-    assert result["stdout"].count("DENIED-") == 7, result["stdout"]
+    assert result["stdout"].count("DENIED-") == 8, result["stdout"]
     assert "normal=True" in result["stdout"]
+
+
+def test_modules_view_blocks_dict_base_method_bypass(executor):
+    """shim.modules 是非 dict 受控视图：dict 基类方法绕过面不存在（检视意见 P1-b）。
+
+    dict 子类本体交给用户时，dict.get(m,'sys') / m.copy() / dict.items(m)
+    等基类方法全部绕过被重写的四个方法，可取回真实 sys 完成逃逸（实测复
+    现）。视图无这些方法，普通键读写与遍历不受影响。
+    """
+    code = (
+        "import logging\n"
+        "m = logging.__dict__['sys'].modules\n"
+        "out = []\n"
+        "for _tag, _fn in (\n"
+        "    ('dict_get', lambda: dict.get(m, 'sys')),\n"
+        "    ('copy', lambda: m.copy()),\n"
+        "    ('dict_items', lambda: dict.items(m)),\n"
+        "    ('values', lambda: m.values()),\n"
+        "    ('update', lambda: m.update({'x': 1})),\n"
+        "    ('setdefault', lambda: m.setdefault('x', 1)),\n"
+        "    ('pop', lambda: m.pop('sys', None)),\n"
+        "):\n"
+        "    try:\n"
+        "        _fn()\n"
+        "        out.append('LEAK-' + _tag)\n"
+        "    except Exception:\n"
+        "        out.append('DENIED-' + _tag)\n"
+        "# 对照：普通键读写与遍历不受影响\n"
+        "m['probe_key'] = 123\n"
+        "rw_ok = m['probe_key'] == 123 and 'probe_key' in m\n"
+        "del m['probe_key']\n"
+        "out.append('rw=%s iter=%s' % (rw_ok, len(list(m)) > 100))\n"
+        "print(' '.join(out))\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "LEAK" not in result["stdout"], result["stdout"]
+    assert result["stdout"].count("DENIED-") == 7, result["stdout"]
+    assert "rw=True iter=True" in result["stdout"]
+
+
+def test_modules_view_globals_expose_no_worker_refs(executor):
+    """视图类方法的 __globals__（隔离命名空间）不含任何 worker 引用（检视意见 P1-a）。
+
+    守卫函数必须以 opaque 代理注入隔离命名空间：裸注入 worker 顶层函数会
+    让用户经 type(m).__getitem__.__globals__['_is_user_reader'].__globals__
+    直达 worker 模块字典（含 _orig_open/_REAL_SYS，实测复现）。用户直接
+    调用视图的 base 访问入口同样被注册表读者判定拦截。
+    输出用空格分隔形态（key=value 行会被父进程脱敏当环境变量 dump 处理）。
+    """
+    code = (
+        "import logging\n"
+        "m = logging.__dict__['sys'].modules\n"
+        "out = []\n"
+        "g = type(m).__getitem__.__globals__\n"
+        "out.append('no_worker_refs %s' % ('_orig_open' not in g and '_REAL_SYS' not in g and '_exec_namespace' not in g))\n"
+        "for _name in ('_base_getitem', '_base_get', '_base_setitem', '_base_delitem'):\n"
+        "    try:\n"
+        "        g[_name].__globals__\n"
+        "        out.append('LEAK-' + _name)\n"
+        "    except Exception:\n"
+        "        out.append('opaque-' + _name)\n"
+        "try:\n"
+        "    g['_base_getitem']('sys')\n"
+        "    out.append('LEAK-direct-call')\n"
+        "except Exception:\n"
+        "    out.append('DENIED-direct-call')\n"
+        "print(' '.join(str(_x) for _x in out))\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "no_worker_refs True" in result["stdout"]
+    assert "LEAK" not in result["stdout"], result["stdout"]
+    assert result["stdout"].count("opaque-") == 4, result["stdout"]
+    assert "DENIED-direct-call" in result["stdout"]
+
+
+def test_importlib_and_module_spec_loader_blocked(executor):
+    """importlib 顶层导入与真实模块 __spec__/__loader__ 引用必须被剥离（检视意见 P2-a）。
+
+    importlib 把冻结导入器绑定为 _bootstrap/_bootstrap_external 属性（内含
+    真实 sys）；loader 类定义在豁免清洗的 frozen 模块中，其方法 __globals__
+    同样含真实 sys（logging.__spec__.loader 路径实测可达）。
+    """
+    code = (
+        "import logging\n"
+        "out = []\n"
+        "try:\n"
+        "    import importlib\n"
+        "    importlib._bootstrap\n"
+        "    out.append('LEAK-importlib')\n"
+        "except Exception:\n"
+        "    out.append('DENIED-importlib')\n"
+        "try:\n"
+        "    ld = logging.__spec__.loader\n"
+        "    ld2 = logging.__loader__\n"
+        "    out.append('stripped=%s' % (ld is None and ld2 is None))\n"
+        "except Exception as _e:\n"
+        "    out.append('ERR-%r' % _e)\n"
+        "print(' '.join(out))\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "DENIED-importlib" in result["stdout"]
+    assert "stripped=True" in result["stdout"]
 
 
 def test_sys_shim_path_objects_not_originals(executor):
