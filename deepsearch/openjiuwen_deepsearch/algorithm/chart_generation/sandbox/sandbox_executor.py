@@ -142,6 +142,13 @@ RESTRICTED_MODULES = frozenset(
         "_socket",           # socket 的 C 实现层
         "_posixsubprocess",  # subprocess 的 C 实现层
         "_ctypes",           # ctypes 的 C 实现层
+        # 导入机制自身：_frozen_importlib* 豁免模块字典清洗（清洗会打断
+        # 受信任库的模块加载），其模块字典内含真实 sys 引用，一旦可达即
+        # 完整逃逸；必须在导入入口一并禁入。
+        "_frozen_importlib",
+        "_frozen_importlib_external",
+        "importlib._bootstrap",
+        "importlib._bootstrap_external",
     }
 )
 
@@ -366,6 +373,10 @@ def _build_sanitized_exception(exc):
 def _init_c_proxy_factory():
     import ctypes as _ct
     _keep = []
+    # 代理转发层（_proxy_call/_proxy_getattr/_meta_*）的 exec 命名空间集合：
+    # 调用方身份判定（_caller_is_user_code）按 f_globals 对象身份跳过这些
+    # 转发帧——它们只是 C 级代理的内部转发，不是真实调用方。
+    _forwarder_globals = []
 
     class _PyMethodDef(_ct.Structure):
         _fields_ = [
@@ -471,7 +482,9 @@ def _init_c_proxy_factory():
         _META_G,
     )
     _ProxyMeta = _META_G["_ProxyMeta"]
+    _forwarder_globals.append(_META_G)
 
+    # 代理转发层集合已在工厂开头初始化。
     def _build_proxy_class(cls_name, call_fn, attr_fn):
         cf_call = _make_cfunc(call_fn, b"_sandbox_proxy_call")
         cf_attr = _make_cfunc(attr_fn, b"_sandbox_proxy_attr")
@@ -480,6 +493,8 @@ def _init_c_proxy_factory():
         g_attr = {"__builtins__": {}, "_cf": cf_attr, "_cls": cls_holder}
         exec(_CALL_SRC, g_call)
         exec(_GETATTR_SRC, g_attr)
+        _forwarder_globals.append(g_call)
+        _forwarder_globals.append(g_attr)
         cls = _ProxyMeta(
             cls_name,
             (),
@@ -518,10 +533,10 @@ def _init_c_proxy_factory():
 
         return _build_proxy_class("_ValueProxy", _call_deny, _attr_lookup)
 
-    return _make_opaque_callable, _make_value_proxy
+    return _make_opaque_callable, _make_value_proxy, _forwarder_globals
 
 
-_make_opaque_callable, _make_value_proxy = _init_c_proxy_factory()
+_make_opaque_callable, _make_value_proxy, _PROXY_FORWARDER_GLOBALS = _init_c_proxy_factory()
 # ctypes 仅在工厂构造期需要，之后从 sys.modules 移除（用户 import 另有拦截）。
 for _c_proxy_mod_name in ("ctypes", "_ctypes"):
     sys.modules.pop(_c_proxy_mod_name, None)
@@ -538,24 +553,76 @@ def _deny_restricted_module(name):
 # （__spec__、__loader__、sys.modules['__main__'] 等）可被用来绕过沙箱
 # 内的其它限制；__main__ 即 worker 引导脚本，其全局命名空间内含原始
 # open、真实 builtins 等敏感引用。预加载的第三方库内部仍会自由使用
-# os/sys/io，因此该限制只对用户代码生效（通过用户命名空间的 __name__
-# 沙箱标记区分调用方；importlib.import_module 入口无调用方信息，按
-# fail-closed 处理）。
+# os/sys/io，因此该限制只对用户代码生效——调用方按调用帧的全局字典
+# 对象身份判定（见 _caller_is_user_code），不依据可被用户任意伪造的
+# globals 参数或 __name__ 标记。
 _USER_EXTRA_RESTRICTED = frozenset({"os", "sys", "io", "_io", "__main__"})
 _INJECTED_SAFE_TOP_MODULES = frozenset({"json", "math", "re", "matplotlib", "numpy", "pandas", "seaborn"})
 _SANDBOX_USER_MARKER = "__sandbox_user_code__"
 _SANDBOX_RUNTIME = {}
 
+# 守卫链上以 worker 全局为 f_globals 的帧名：这些函数是沙箱守卫自身的调用
+# 中间层（C 回调 _dispatch 与 _safe_import → _check_user_import 守卫链），
+# 身份判定时必须跳过，不能视为"worker 自身代码调用方"。用户无法伪造这些
+# 帧进行绕过：用户帧的 f_globals 恒为 _exec_namespace（对象身份先于帧名
+# 判定），用户也没有任何途径创建 f_globals 为 worker 全局的帧。
+_GUARD_WORKER_FRAME_NAMES = frozenset({
+    "_caller_is_user_code", "_check_user_import",
+    "_safe_import", "_safe_import_module", "_dispatch",
+})
 
-def _check_user_import(absolute_name, globals_dict):
+
+def _caller_is_user_code():
+    """沿调用帧链判定 import / sys.modules 访问是否源自用户代码。
+
+    不再依据可伪造的 globals 参数（真实模块的 ``__builtins__`` 就是解释器
+    真实 builtins 字典，用户传一个不带标记的伪造 globals 即可让
+    ``_safe_import`` 放行 sys）或 ``__name__`` 标记判定调用方。帧判定依据
+    对象身份，用户无法伪造：用户代码的所有帧（含其定义的函数/类体/推导式）
+    的 ``f_globals`` 恒为同一个 ``_exec_namespace`` 字典对象；用户也没有任何
+    创建新命名空间的途径（eval/exec/compile 已在受限 builtins 中禁用）。
+
+    从调用本判定的守卫帧向外回溯：
+    - ``f_globals`` 为用户 exec 命名空间（对象身份）→ 用户代码；
+    - 守卫链帧（``_safe_import`` → ``_check_user_import`` 的 worker 全局帧、
+      C 回调 ``_dispatch`` 帧）、C 级代理转发帧（``_proxy_call`` /
+      ``_proxy_getattr`` / 代理元类）与 ``_SafeModulesDict`` 方法帧只是守卫
+      / 代理内部转发，跳过后继续向外；
+    - 第一个其余帧即真实调用方（受信任库 / worker 引导代码）→ 非用户。
+    """
+    _exec_ns = _SANDBOX_RUNTIME.get("exec_namespace")
+    _worker_globals = globals()
+    _guard_ns = _safe_modules_dict_globals
+    f = _REAL_GETFRAME(1)
+    while f is not None:
+        g = f.f_globals
+        if g is _exec_ns:
+            return True
+        if g is _worker_globals:
+            if f.f_code.co_name in _GUARD_WORKER_FRAME_NAMES:
+                f = f.f_back
+                continue
+            # worker 引导代码自身的调用（如引导期 import os/sys/io）→ 非用户
+            return False
+        if g in _PROXY_FORWARDER_GLOBALS:
+            f = f.f_back
+            continue
+        if g is _guard_ns:
+            # _SafeModulesDict 的方法帧（__getitem__/get/__contains__/__setitem__）
+            f = f.f_back
+            continue
+        return False
+    return False
+
+
+def _check_user_import(absolute_name):
     """用户代码额外禁入模块校验。
 
-    globals_dict 为 None 时（importlib.import_module 等不携带调用方信息的
-    入口）无法区分调用方，按用户代码处理（fail-closed）。
+    调用方按调用帧对象身份判定（``_caller_is_user_code``）：受信任库与
+    worker 引导代码的 import 不受额外禁入名单约束，用户命名空间（含经
+    真实 builtins ``__import__`` 的伪造 globals 调用）一律校验。
     """
-    if globals_dict is None or (
-        isinstance(globals_dict, dict) and globals_dict.get("__name__") == _SANDBOX_USER_MARKER
-    ):
+    if _caller_is_user_code():
         _parts = _name_parts(absolute_name)
         if _parts and _parts[0] in _USER_EXTRA_RESTRICTED:
             _deny_restricted_module(absolute_name)
@@ -576,7 +643,7 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     if level and isinstance(globals, dict):
         _pkg = globals.get("__package__") or globals.get("__name__")
     _absolute_name = _absolute_module_name(name, _pkg, level)
-    _check_user_import(_absolute_name, globals)
+    _check_user_import(_absolute_name)
     _check_import_target(_absolute_name, fromlist)
     return _orig_import(name, globals, locals, fromlist, level)
 
@@ -624,7 +691,7 @@ def _user_import(name, globals=None, locals=None, fromlist=(), level=0):
 
 def _safe_import_module(name, package=None):
     _absolute_name = _absolute_module_name(name, package)
-    _check_user_import(_absolute_name, None)
+    _check_user_import(_absolute_name)
     _check_import_target(_absolute_name)
     _mod = _orig_import_module(name, package)
     # 注意：importlib.import_module 也被受信任库（如 matplotlib 的 backend 加载）
@@ -683,29 +750,14 @@ def _deny_module_access(key):
 # ImportError 的 traceback 帧可见 f_globals 仅有 C 级代理与 frozenset 数据，
 # 无法经 e.__traceback__.tb_frame.f_globals 回溯 worker 全局（Ryan#2 修复）。
 # 导入机制（importlib._bootstrap / _bootstrap_external）自己也通过 shim 的
-# sys.modules 读写模块注册表，必须放行受限条目；区分方式是检查调用帧的
-# __name__（用户帧是 _SANDBOX_USER_MARKER，必然不匹配）。
+# sys.modules 读写模块注册表，必须放行受限条目；区分方式是调用帧的对象
+# 身份判定（_caller_is_user_code）：_bootstrap 的帧 f_globals 为其模块字典
+# （非用户命名空间身份）→ 放行；用户帧 → 拦截。旧实现用 _getframe(2) 猜
+# 帧深度并检查 __name__ 前缀，深度随调用形态漂移，且 __name__ 可被用户
+# 改写（__name__='importlib.x' 即可放行），一并废弃。
 # 尽早捕获原始 _getframe：后续 sys._getframe 会被替换为守卫版本。
 _REAL_SYS = sys
 _REAL_GETFRAME = sys._getframe
-_REAL_CURRENT_FRAMES = sys._current_frames
-_safe_machinery_checker_globals = {
-    "__builtins__": {},
-    "dict": dict,
-    "str": str,
-    "_getframe": _REAL_GETFRAME,
-}
-exec(
-    "def _machinery_ok():\n"
-    "    try:\n"
-    "        f = _getframe(2)\n"
-    "    except ValueError:\n"
-    "        return False\n"
-    "    g = f.f_globals\n"
-    "    return isinstance(g, dict) and str(g.get('__name__', '')).startswith('importlib.')\n",
-    _safe_machinery_checker_globals,
-)
-_machinery_ok = _safe_machinery_checker_globals["_machinery_ok"]
 
 _safe_modules_dict_globals = {
     "__builtins__": {
@@ -719,7 +771,18 @@ _safe_modules_dict_globals = {
     "str": str,
     "_restricted": _restricted,
     "_deny": _make_opaque_callable(_deny_module_access),
-    "_machinery_ok": _machinery_ok,
+    "_is_user_reader": _caller_is_user_code,
+    # shim 经 _sanitize_module_dict 注入到所有真实模块字典，用户可从任意
+    # 模块字典的 sys 引用拿到 shim.modules（即本注册表原对象）。除
+    # _restricted 外，以下条目对用户读者也必须拦截——它们要么未参与字典
+    # 清洗（豁免），要么本身即逃逸起点：os/sys/io 的 __spec__/__loader__
+    # 元属性可回溯到含真实 sys 的模块字典；_frozen_importlib* 完全豁免
+    # 清洗。对库读者（非用户身份帧）这些条目正常放行，不影响渲染路径。
+    "_extra_blocked": frozenset({
+        "os", "sys", "io", "_io", "__main__",
+        "_frozen_importlib", "_frozen_importlib_external",
+        "importlib._bootstrap", "importlib._bootstrap_external",
+    }),
 }
 exec(
     """
@@ -732,26 +795,31 @@ def _is_restricted_name(name):
 
 
 class _SafeModulesDict(dict):
-    \"\"\"安全的 sys.modules 包装器，阻止用户访问危险模块与 worker 自身（__main__）\"\"\"
+    \"\"\"安全的 sys.modules 包装器：按读者身份拦截用户对敏感条目的访问\"\"\"
 
     @staticmethod
     def _blocked(key):
-        return key == "__main__" or _is_restricted_name(key)
+        return _is_restricted_name(key) or key in _extra_blocked
 
     def __getitem__(self, key):
-        if self._blocked(key) and not _machinery_ok():
+        if self._blocked(key) and _is_user_reader():
             _deny(key)
         return dict.__getitem__(self, key)
 
     def get(self, key, default=None):
-        if self._blocked(key) and not _machinery_ok():
+        if self._blocked(key) and _is_user_reader():
             return default
         return dict.get(self, key, default)
 
     def __contains__(self, key):
-        if self._blocked(key) and not _machinery_ok():
+        if self._blocked(key) and _is_user_reader():
             return False
         return dict.__contains__(self, key)
+
+    def __setitem__(self, key, value):
+        if self._blocked(key) and _is_user_reader():
+            _deny(key)
+        dict.__setitem__(self, key, value)
 """,
     _safe_modules_dict_globals,
 )
@@ -1364,13 +1432,14 @@ del _sb_name, _sb_value
 
 # 完成命名空间构建
 _exec_namespace["__builtins__"] = _safe_builtins
-# 用户命名空间打上沙箱标记：真实 builtins 的 _safe_import 据此对用户
-# 代码施加额外禁入名单（深度防御；主守卫为注入的 __import__，见下）
+# 用户命名空间打上沙箱标记：仅作为命名空间来源的标识保留（用户可改写自身
+# __name__，任何安全判定都不再依赖该标记，见 _caller_is_user_code）
 _exec_namespace["__name__"] = _SANDBOX_USER_MARKER
 # globals 级 __import__：import 语句优先查 globals 的 __import__，
 # 用户改写 __name__ / 伪造 globals 都绕不过该守卫（F-001 审查修复）
 _exec_namespace["__import__"] = _safe_builtins['__import__']
-# 注册用户命名空间：供运行期识别用户命名空间对象（帧访问已 fail-closed，见 _guarded_getframe）
+# 注册用户命名空间：_caller_is_user_code 以该字典的对象身份判定调用方是否
+# 用户代码（用户所有帧的 f_globals 恒为此对象，不可伪造）
 _SANDBOX_RUNTIME["exec_namespace"] = _exec_namespace
 
 # 注入常用科学计算模块到隔离命名空间
@@ -1414,7 +1483,7 @@ def _build_os_namespace_proxy():
 # plt.os）拿到真实 sys / 受限模块，再经 sys._getframe 沿帧链回溯 worker 全局
 #（bot#207690317 / Ryan#2 修复）。策略是"替换"而非"删除"：受信任库在函数体内
 # 大量使用 sys / os / io，直接删除会破坏渲染路径，替换则两全。
-# _REAL_SYS / _REAL_GETFRAME / _REAL_CURRENT_FRAMES 已在 Phase 2 前部捕获。
+# _REAL_SYS / _REAL_GETFRAME 已在 Phase 2 前部捕获（供调用方身份判定使用）。
 
 
 def _guarded_getframe(depth=0):
@@ -1430,12 +1499,30 @@ def _guarded_current_frames():
     raise PermissionError("sys._current_frames() is not allowed in the sandbox.")
 
 
+def _guarded_current_exceptions():
+    # Python 3.12+ 的 sys._current_exceptions 同样返回帧关联的异常/帧数据，
+    # 与 _current_frames 一并对真实 sys 替换为守卫版本（深度防御）。
+    raise PermissionError("sys._current_exceptions() is not allowed in the sandbox.")
+
+
 def _blocked_sys_trace(*args, **kwargs):
     raise PermissionError("sys.settrace()/setprofile() is not allowed in the sandbox.")
 
 
 def _build_sys_shim():
-    """构建只暴露安全子集的 sys 代理视图（数据只读副本 + C 级守卫函数）。"""
+    """构建只暴露安全子集的 sys 代理视图（数据只读副本 + C 级守卫函数）。
+
+    一切对象引用的暴露面收敛：
+    - 钩子函数（excepthook/displayhook 等 builtin 函数的 ``__self__`` 即真实
+      sys 模块）统一包装为属性不可访问的 C 级代理；
+    - path 系列可变对象给副本，防止用户注入导入器/篡改模块搜索路径；
+      meta_path / path_hooks / path_importer_cache 的元素本身是
+      importlib 的 finder 类与实例，其方法的 ``__globals__`` 即豁免清洗的
+      _bootstrap_external 模块字典（内含真实 sys），因此只暴露空容器——
+      真实导入路径解析由导入机制经真实 sys 完成，不受副本影响；
+    - modules 直接暴露 ``_SafeModulesDict`` 注册表本体，敏感条目的读写
+      由其读者身份判定拦截（见 _safe_modules_dict_globals 注释）。
+    """
     _values = {
         "argv": list(sys.argv),
         "byteorder": sys.byteorder,
@@ -1460,23 +1547,28 @@ def _build_sys_shim():
         "is_finalizing": sys.is_finalizing(),
         "warnoptions": tuple(sys.warnoptions),
         "tracebacklimit": getattr(sys, "tracebacklimit", None),
-        "excepthook": sys.excepthook,
-        "unraisablehook": getattr(sys, "unraisablehook", None),
-        "displayhook": sys.displayhook,
-        "breakpointhook": getattr(sys, "breakpointhook", None),
         "stdlib_module_names": frozenset(getattr(sys, "stdlib_module_names", ())),
         "platlibdir": getattr(sys, "platlibdir", ""),
         "thread_info": getattr(sys, "thread_info", None),
         "_xoptions": dict(getattr(sys, "_xoptions", {})),
         "modules": sys.modules,
-        "path": sys.path,
-        "path_hooks": sys.path_hooks,
-        "path_importer_cache": sys.path_importer_cache,
-        "meta_path": sys.meta_path,
+        # 只读副本：用户可 append 工作目录后 import 自写 .py（写白名单允许
+        # 写工作目录），自写模块顶层走真实 builtins 的 __import__，导入即逃逸。
+        "path": list(sys.path),
+        "path_hooks": [],
+        "path_importer_cache": {},
+        "meta_path": [],
         "stdin": sys.stdin,
         "stdout": sys.stdout,
         "stderr": sys.stderr,
     }
+    # excepthook / unraisablehook / displayhook / breakpointhook 是绑定在
+    # 真实 sys 模块上的 builtin 函数，.__self__ 即真实 sys 模块，与 os 代理
+    # （_build_os_namespace_proxy）一致地做不透明包装。
+    for _hook_name in ("excepthook", "unraisablehook", "displayhook", "breakpointhook"):
+        _hook = getattr(sys, _hook_name, None)
+        if _hook is not None:
+            _values[_hook_name] = _make_opaque_callable(_hook)
     for _fn_name, _fn in (
         ("audit", sys.audit),
         ("intern", sys.intern),
@@ -1543,8 +1635,8 @@ def _sanitize_all_module_dicts():
         # 所有新模块的创建都会抛 TypeError（受信任库经 importlib.import_module
         # 加载子模块的路径随即全断）。冻结导入器在 sys.modules 中的键名是
         # _frozen_importlib / _frozen_importlib_external（importlib._bootstrap
-        # 仅是别名）。用户无法触达这些模块对象：sys.modules 的受限条目读取
-        # 已被 _SafeModulesDict 阻断。
+        # 仅是别名）。用户对这两个注册表条目的读取已被 _SafeModulesDict 的
+        # 读者身份判定拦截（_extra_blocked），import 本身也被受限名单拒绝。
         if _mod_name in ("_frozen_importlib", "_frozen_importlib_external") or (
             _mod_name.startswith("importlib._bootstrap")
         ):
@@ -1553,10 +1645,17 @@ def _sanitize_all_module_dicts():
 
 
 # 真实 sys 的帧回溯入口同样换成守卫版本（深度防御：即便用户经由未清理的
-# 引用拿到真实 sys，也无法沿帧链走到 worker / 代理工厂帧）。
+# 引用拿到真实 sys，也无法沿帧链走到 worker / 代理工厂帧）。_current_frames
+# 与 3.12+ 的 _current_exceptions 返回的帧/异常对象同样可沿 f_back 链回溯
+# worker 全局，sys.monitoring 可注册事件回调观察帧，一并以守卫替换。
 sys._getframe = _make_opaque_callable(_guarded_getframe)
+sys._current_frames = _make_opaque_callable(_guarded_current_frames)
 sys.settrace = _make_opaque_callable(_blocked_sys_trace)
 sys.setprofile = _make_opaque_callable(_blocked_sys_trace)
+if hasattr(sys, "_current_exceptions"):
+    sys._current_exceptions = _make_opaque_callable(_guarded_current_exceptions)
+if hasattr(sys, "monitoring"):
+    sys.monitoring = _BLOCKING_MODULE_SHIM
 _sanitize_all_module_dicts()
 
 

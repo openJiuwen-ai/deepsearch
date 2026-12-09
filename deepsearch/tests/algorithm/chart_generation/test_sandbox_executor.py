@@ -705,3 +705,97 @@ def test_trusted_runtime_frame_access_still_works(executor):
     assert "warned 1" in result["stdout"]
 
 
+def test_fake_globals_import_via_real_builtins_blocked(executor):
+    """经真实模块 __builtins__ 的 _safe_import 伪造 globals 必须拿不到真实 sys/os/io/__main__。
+
+    真实模块的 __dict__['__builtins__'] 是解释器真实 builtins 字典（其中
+    __import__ 为 _safe_import 的代理），用户传不带沙箱标记的伪造 globals
+    即可绕过旧的 __name__ 标记判定——现按调用帧对象身份判定调用方。
+    """
+    code = (
+        "import logging\n"
+        "b = logging.__dict__['__builtins__']\n"
+        "imp = b['__import__'] if isinstance(b, dict) else getattr(b, '__import__')\n"
+        "for _m in ('sys', 'os', 'io', '__main__'):\n"
+        "    try:\n"
+        "        imp(_m, {'__name__': 'x'})\n"
+        "        print('LEAK', _m)\n"
+        "    except Exception:\n"
+        "        print('DENIED', _m)\n"
+        "# 对照：用户命名空间的常规 import 不受影响\n"
+        "import json\n"
+        "print('DONE', json is not None)\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "LEAK" not in result["stdout"], result["stdout"]
+    assert result["stdout"].count("DENIED") == 4, result["stdout"]
+    assert "DONE True" in result["stdout"]
+
+
+def test_sys_shim_hooks_and_modules_converged(executor):
+    """shim 的 hooks 必须不透明包装；modules 对用户读者拦截敏感条目。
+
+    excepthook 等 builtin 钩子的 __self__ 即真实 sys 模块；shim.modules 直接
+    暴露注册表本体，sys/os/io/_frozen_importlib* 等条目对用户读者必须拦截
+    （含改写 __name__='importlib.x' 的旧 _machinery_ok 放行路径）。
+    """
+    code = (
+        "import logging\n"
+        "shim = logging.__dict__['sys']\n"
+        "out = []\n"
+        "try:\n"
+        "    shim.excepthook.__self__\n"
+        "    out.append('LEAK-hook')\n"
+        "except PermissionError:\n"
+        "    out.append('DENIED-hook')\n"
+        "m = shim.modules\n"
+        "real = __name__\n"
+        "__name__ = 'importlib.x'\n"
+        "for _k in ('sys', 'os', 'io', '_frozen_importlib', '_frozen_importlib_external', '__main__'):\n"
+        "    try:\n"
+        "        m[_k]\n"
+        "        out.append('LEAK-' + _k)\n"
+        "    except Exception:\n"
+        "        out.append('DENIED-' + _k)\n"
+        "__name__ = real\n"
+        "# 对照：普通键的读取/成员判断不受影响\n"
+        "out.append('normal=%s' % ('logging' in m and m.get('logging') is not None))\n"
+        "print(' '.join(out))\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "LEAK" not in result["stdout"], result["stdout"]
+    assert "DENIED-hook" in result["stdout"]
+    assert result["stdout"].count("DENIED-") == 7, result["stdout"]
+    assert "normal=True" in result["stdout"]
+
+
+def test_sys_shim_path_objects_not_originals(executor):
+    """path 给只读语义副本、meta_path/path_hooks/path_importer_cache 不再暴露 finder 对象。
+
+    meta_path 等容器元素（PathFinder/FileFinder 等）方法的 __globals__ 即
+    豁免清洗的 _bootstrap_external 模块字典（内含真实 sys）；path 原对象可
+    被用户 append 工作目录后 import 自写模块，导入即逃逸。
+    输出用空格分隔形态（key=value 行会被父进程脱敏当环境变量 dump 处理）。
+    """
+    code = (
+        "import logging\n"
+        "shim = logging.__dict__['sys']\n"
+        "meta_ok = len(shim.meta_path) == 0\n"
+        "hooks_ok = len(shim.path_hooks) == 0\n"
+        "cache_ok = len(shim.path_importer_cache) == 0\n"
+        "# path 为副本：append 注入不影响 import 机制的真实搜索路径\n"
+        "shim.path.append('injected_dir')\n"
+        "import json\n"
+        "print('meta_empty', meta_ok, 'hooks_empty', hooks_ok, 'cache_empty', cache_ok, 'import_ok', json is not None)\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "meta_empty True" in result["stdout"]
+    assert "hooks_empty True" in result["stdout"]
+    assert "cache_empty True" in result["stdout"]
+    assert "import_ok True" in result["stdout"]
+
+
+
