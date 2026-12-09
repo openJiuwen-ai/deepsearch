@@ -4,6 +4,7 @@
 
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
+from pydantic import BaseModel
 import pytest
 
 from server.core.api_auth import (
@@ -18,9 +19,16 @@ from server.core.api_auth import (
 def _build_test_app() -> FastAPI:
     app = FastAPI(dependencies=[Depends(require_api_token), Depends(require_authorized_space)])
 
+    class _SpaceModel(BaseModel):
+        space_id: str
+
     @app.post("/api/test/json")
     async def json_endpoint(payload: dict):
         return {"space_id": payload.get("space_id")}
+
+    @app.post("/api/test/model")
+    async def model_endpoint(payload: _SpaceModel):
+        return {"space_id": payload.space_id}
 
     @app.post("/api/test/spaces/{space_id}/items")
     async def path_endpoint(space_id: str, payload: dict):
@@ -29,6 +37,10 @@ def _build_test_app() -> FastAPI:
     @app.post("/api/test/upload")
     async def upload_endpoint(space_id: str | None = None):
         return {"ok": True}
+
+    @app.get("/api/test/empty")
+    async def empty_endpoint(space_id: str):
+        return {"space_id": space_id}
 
     return app
 
@@ -97,6 +109,58 @@ def test_require_authorized_space_conflicting_allowed_spaces_rejected(monkeypatc
 
     resp = client.post("/api/test/json?space_id=space_a", json={"space_id": "space_b"})
     assert resp.status_code == 404
+
+
+def test_require_authorized_space_blocks_missing_or_empty_content_type_json(monkeypatch):
+    """F-008 回归：缺失或为空的 Content-Type 仍会被 FastAPI 按 JSON 解析，必须同步校验 space_id。"""
+    monkeypatch.delenv(API_TOKEN_ENV, raising=False)
+    monkeypatch.setenv(ALLOWED_SPACES_ENV, "space_a")
+    client = TestClient(_build_test_app())
+
+    # 1. 完全不带 Content-Type 头 + 越权 JSON body -> 404
+    resp_no_ct = client.post(
+        "/api/test/model",
+        content=b'{"space_id":"space_b"}',
+    )
+    assert resp_no_ct.status_code == 404
+
+    # 2. 空 Content-Type 头 + 越权 JSON body -> 404
+    resp_empty_ct = client.post(
+        "/api/test/model",
+        content=b'{"space_id":"space_b"}',
+        headers={"Content-Type": ""},
+    )
+    assert resp_empty_ct.status_code == 404
+
+    # 3. 空白 Content-Type 头 + 越权 JSON body -> 404
+    resp_ws_ct = client.post(
+        "/api/test/model",
+        content=b'{"space_id":"space_b"}',
+        headers={"Content-Type": "   "},
+    )
+    assert resp_ws_ct.status_code == 404
+
+    # 4. *+json 变体 + 越权 JSON body -> 404
+    resp_plus_json = client.post(
+        "/api/test/model",
+        content=b'{"space_id":"space_b"}',
+        headers={"Content-Type": "application/problem+json; charset=utf-8"},
+    )
+    assert resp_plus_json.status_code == 404
+
+    # 5. 无 Content-Type 头 + 合法白名单 space_id -> 200
+    resp_ok = client.post(
+        "/api/test/model",
+        content=b'{"space_id":"space_a"}',
+    )
+    assert resp_ok.status_code == 200
+    assert resp_ok.json() == {"space_id": "space_a"}
+
+    # 6. 无请求体且无 Content-Type 的 GET 查询请求 -> 正常校验 query 参数并放行/拒绝
+    resp_get_ok = client.get("/api/test/empty?space_id=space_a")
+    assert resp_get_ok.status_code == 200
+    resp_get_deny = client.get("/api/test/empty?space_id=space_b")
+    assert resp_get_deny.status_code == 404
 
 
 def test_validate_bind_security(monkeypatch):
