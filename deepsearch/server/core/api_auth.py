@@ -107,13 +107,20 @@ def _collect_str_values(raw) -> list[str]:
 def _parse_content_type(raw_header: Optional[str]) -> tuple[str, str]:
     """按与 FastAPI 一致的规则解析 Content-Type。
 
-    返回 ``(maintype, subtype)``（均为小写）；缺失或为空时返回 ``("", "")``。
+    返回 ``(maintype, subtype)``（均为小写）；缺失、为空或解析异常时返回
+    ``("", "")``（fail-closed 交由上层按 JSON 尝试解析，防止 500 冒泡）。
     """
     if not raw_header or not raw_header.strip():
         return "", ""
-    message = email.message.Message()
-    message["content-type"] = raw_header
-    return message.get_content_maintype().lower(), message.get_content_subtype().lower()
+    try:
+        message = email.message.Message()
+        message["content-type"] = raw_header
+        return message.get_content_maintype().lower(), message.get_content_subtype().lower()
+    except ValueError:
+        # Starlette header 值经 latin-1 解码可含非 ASCII obs-text（0x80-0xFF），
+        # Python 3.11 及以下 Message.__setitem__ 会抛 UnicodeEncodeError（ValueError 子类）。
+        logger.debug("[AUTH] Unparseable Content-Type header: %r", raw_header)
+        return "", ""
 
 
 async def _extract_space_ids(request: Request) -> list[str]:

@@ -809,4 +809,60 @@ def test_sys_shim_312_frame_and_monitoring_blocked(executor):
         assert f"OK {fn}" in result["stdout"]
 
 
+def test_pr510_ast_parse_and_importlib_submodule_behavior(executor):
+    """PR 510 检视修复：ast.parse/literal_eval 透传 _feature_version 正常可用；importlib 未放行子模块显式 ImportError。"""
+    ok_code = (
+        "import ast\n"
+        "tree = ast.parse('x = 1 + 2')\n"
+        "val = ast.literal_eval('[1, 2, 3]')\n"
+        "print('AST_OK', len(tree.body), val)\n"
+        "from importlib import import_module\n"
+        "m = import_module('math')\n"
+        "print('IMP_OK', m.floor(2.9))\n"
+    )
+    ok_res = _run(executor, ok_code)
+    assert ok_res["error"] is False, ok_res["stderr"]
+    assert "AST_OK 1 [1, 2, 3]" in ok_res["stdout"]
+    assert "IMP_OK 2" in ok_res["stdout"]
+
+    for snippet in (
+        "import importlib.metadata\nprint('IMPORTED')\n",
+        "from importlib import metadata\nprint('IMPORTED')\n",
+        "from importlib import reload\nprint('IMPORTED')\n",
+    ):
+        res = _run(executor, snippet)
+        assert res["error"] is True, (snippet, res["stdout"], res["stderr"])
+        assert "ImportError" in res["stderr"], (snippet, res["stderr"])
+        assert "IMPORTED" not in res["stdout"]
+
+
+def test_module_spec_loader_stripped_and_dict_base_methods_blocked(executor):
+    """吸收 PR 512 加固：剥离 __spec__.loader/__loader__ 阻断 frozen loader 逃逸，并验证 dict 基类方法全阻断。"""
+    code = (
+        "import logging\n"
+        "print('LOADER_STRIPPED', logging.__spec__.loader is None and logging.__loader__ is None)\n"
+        "m = logging.__dict__['sys'].modules\n"
+        "for tag, fn in (\n"
+        "    ('dict_get', lambda: dict.get(m, 'sys')),\n"
+        "    ('copy', lambda: m.copy()),\n"
+        "    ('dict_items', lambda: dict.items(m)),\n"
+        "    ('values', lambda: m.values()),\n"
+        "    ('update', lambda: m.update({'x': 1})),\n"
+        "    ('setdefault', lambda: m.setdefault('x', 1)),\n"
+        "    ('pop', lambda: m.pop('sys', None)),\n"
+        "):\n"
+        "    try:\n"
+        "        fn()\n"
+        "        print('LEAK', tag)\n"
+        "    except Exception:\n"
+        "        print('OK', tag)\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "LOADER_STRIPPED True" in result["stdout"]
+    assert "LEAK" not in result["stdout"], result["stdout"]
+    for tag in ("dict_get", "copy", "dict_items", "values", "update", "setdefault", "pop"):
+        assert f"OK {tag}" in result["stdout"]
+
+
 

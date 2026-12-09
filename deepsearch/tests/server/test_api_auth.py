@@ -5,6 +5,7 @@
 from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
+from starlette.requests import Request
 import pytest
 
 from server.core.api_auth import (
@@ -161,6 +162,54 @@ def test_require_authorized_space_blocks_missing_or_empty_content_type_json(monk
     assert resp_get_ok.status_code == 200
     resp_get_deny = client.get("/api/test/empty?space_id=space_b")
     assert resp_get_deny.status_code == 404
+
+
+def test_non_ascii_and_unparseable_content_type_fails_closed(monkeypatch):
+    """吸收 PR 512 加固：非 ASCII（obs-text）或解析异常的 Content-Type 不得冒泡 500，且异常时按 JSON fail-closed 拦截越权。"""
+    import asyncio
+    from fastapi import HTTPException
+    from server.core import api_auth
+
+    async def _make_request(header_value: bytes | None, body: bytes) -> Request:
+        async def receive():
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        return Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/test/model",
+                "root_path": "",
+                "query_string": b"",
+                "server": ("testserver", 80),
+                "client": ("testclient", 123),
+                "headers": [(b"content-type", header_value)] if header_value is not None else [],
+            },
+            receive=receive,
+        )
+
+    ids = asyncio.run(
+        api_auth._extract_space_ids(
+            asyncio.run(_make_request(b"application/js\xf6n", b'{"space_id":"space_b"}'))
+        )
+    )
+    assert isinstance(ids, list)
+
+    # 模拟 Python 3.11 及以下 email.message 对非 ASCII header 抛 UnicodeEncodeError
+    class _FailingMessage:
+        def __setitem__(self, key, val):
+            raise UnicodeEncodeError("ascii", "\xf6", 0, 1, "ordinal not in range(128)")
+
+    monkeypatch.setattr(api_auth.email.message, "Message", _FailingMessage)
+    monkeypatch.delenv(API_TOKEN_ENV, raising=False)
+    monkeypatch.setenv(ALLOWED_SPACES_ENV, "space_a")
+
+    req = asyncio.run(_make_request(b"application/js\xf6n", b'{"space_id":"space_b"}'))
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(api_auth.require_authorized_space(req))
+    assert exc_info.value.status_code == 404
 
 
 def test_validate_bind_security(monkeypatch):

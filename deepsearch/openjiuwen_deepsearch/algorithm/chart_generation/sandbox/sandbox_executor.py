@@ -347,8 +347,6 @@ del _os_file_dir
 
 _REAL_SYS = sys
 _REAL_GETFRAME = sys._getframe
-_REAL_CURRENT_FRAMES = sys._current_frames
-_REAL_CURRENT_EXCEPTIONS = getattr(sys, "_current_exceptions", None)
 _BOOTSTRAP_TRUSTED_DICT_IDS = set()
 for _boot_mod in list(_REAL_SYS.modules.values()):
     if _boot_mod is not None:
@@ -707,10 +705,11 @@ def _deny_restricted_module(name):
 # 用户命名空间额外禁入的模块：真实 os / sys / io 模块的元属性
 # （__spec__、__loader__、sys.modules['__main__'] 等）可被用来绕过沙箱
 # 内的其它限制；__main__ 即 worker 引导脚本，其全局命名空间内含原始
-# open、真实 builtins 等敏感引用。预加载的第三方库内部仍会自由使用
-# os/sys/io，因此该限制只对用户代码生效（通过用户命名空间的 __name__
-# 沙箱标记区分调用方；importlib.import_module 入口无调用方信息，按
-# fail-closed 处理）。
+# open、真实 builtins 等敏感引用；_frozen_importlib* / _imp / zipimport
+# 是导入机制 C 级实现层。预加载的第三方库内部仍会自由使用 os/sys/io，
+# 因此该限制只对用户代码生效——判定依据是真实调用帧 f_globals 的对象
+# 身份（引导期捕获的模块字典集合 / 注册表 + 可信来源目录），而非任何
+# 可被用户伪造的 globals 参数（详见 _is_trusted_caller_frame）。
 _USER_EXTRA_RESTRICTED = frozenset({
     "os", "sys", "io", "_io", "__main__",
     "_frozen_importlib", "_frozen_importlib_external", "_imp", "zipimport",
@@ -790,7 +789,14 @@ def _is_trusted_caller_frame():
 
 
 def _check_user_import(absolute_name, fromlist=None, enforce=False):
-    """用户代码额外禁入模块校验（不信任可伪造的 globals 参数）。"""
+    """用户代码额外禁入模块校验（不信任可伪造的 globals 参数）。
+
+    ``enforce=True`` 用于无调用方信息的用户命名空间专用入口（_user_import /
+    importlib.import_module），无条件按用户代码校验；``enforce=False`` 用于
+    真实 builtins 的 __import__ 代理（_safe_import），受信任库内部 import
+    放行，用户帧（含经真实模块 __builtins__ 转发来的伪造 globals 调用）
+    一律施加额外禁入名单。
+    """
     if enforce or not _is_trusted_caller_frame():
         if _is_user_extra_restricted(absolute_name):
             _deny_restricted_module(absolute_name)
@@ -849,6 +855,17 @@ def _user_import(name, globals=None, locals=None, fromlist=(), level=0):
     _parts = _name_parts(_absolute_name)
     _check_user_import(_absolute_name, fromlist=fromlist, enforce=True)
     _check_import_target(_absolute_name, fromlist)
+    if _parts and _parts[0] == "importlib":
+        # importlib 仅开放 import_module / invalidate_caches 顶层白名单，
+        # 其余未放行子模块（如 importlib.metadata / resources / reload）显式拒绝，
+        # 避免导入"成功"却被静默替换为父级代理导致后续属性访问才报错。
+        if len(_parts) > 1:
+            _deny_restricted_module(_absolute_name)
+        for _item in fromlist or ():
+            if isinstance(_item, str) and _item and _item not in (
+                "import_module", "invalidate_caches", "__name__"
+            ):
+                _deny_restricted_module(f"importlib.{_item}")
     _mod = _orig_import(name, globals, locals, fromlist, level)
     # importlib 仅暴露白名单接口（import_module/invalidate_caches），阻断
     # importlib._bootstrap / _bootstrap_external / sys / reload。
@@ -1833,12 +1850,25 @@ _DICT_BLOCK_FULL = frozenset({
 
 
 def _sanitize_module_dict(_mod):
-    """清理单个模块字典：真实 sys 引用换为 shim，受限模块引用换为阻断代理。"""
+    """清理单个模块字典：真实 sys 引用换为 shim，受限模块引用换为阻断代理，
+    并剥离 __spec__.loader / __loader__ 以防经冻结导入器类方法回溯真实 sys。"""
     _d = getattr(_mod, "__dict__", None)
     if not isinstance(_d, dict):
         return
     for _attr in list(_d.keys()):
         _val = _d[_attr]
+        if _attr in ("__spec__", "__loader__"):
+            # loader 类定义在豁免清洗的 frozen 模块（_bootstrap/_bootstrap_external）
+            # 中，其方法 __globals__ 含真实 sys（实测 logging.__spec__.loader
+            # 路径可达）——剥离 loader 引用，spec 的 name/origin 等数据保留。
+            if _attr == "__spec__" and _val is not None and hasattr(_val, "loader"):
+                try:
+                    _val.loader = None
+                    continue
+                except Exception:
+                    pass
+            _d[_attr] = None
+            continue
         if _val is _REAL_SYS:
             _d[_attr] = _SYS_SHIM
         elif isinstance(_val, type(sys)):
@@ -1858,7 +1888,10 @@ def _sanitize_all_module_dicts():
         # 导入机制自身的模块字典不能清理：_bootstrap._new_module 是
         # type(sys)(name)，sys 被替换成 shim 后 type(shim) 是代理类，
         # 所有新模块的创建都会抛 TypeError（受信任库经 importlib.import_module
-        # 加载子模块的路径随即全断）。
+        # 加载子模块的路径随即全断）。冻结导入器在 sys.modules 中的键名是
+        # _frozen_importlib / _frozen_importlib_external（importlib._bootstrap
+        # 仅是别名）；它们的字典已在引导期记入可信身份集合，且条目已被
+        # _SafeModulesDict / shim modules 代理无条件拦截，用户不可触达。
         if _mod_name in ("_frozen_importlib", "_frozen_importlib_external", "zipimport") or (
             _mod_name.startswith("importlib._bootstrap")
         ):
@@ -1903,10 +1936,10 @@ def _guarded_exec(source, globals=None, locals=None, /, *, closure=None):
     return _orig_exec(source, globals, locals)
 
 
-def _guarded_compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1):
+def _guarded_compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1, **kwargs):
     if not _is_trusted_caller_frame():
         raise PermissionError("compile() is not allowed in sandbox.")
-    return _orig_compile(source, filename, mode, flags, dont_inherit, optimize)
+    return _orig_compile(source, filename, mode, flags, dont_inherit, optimize, **kwargs)
 
 
 builtins.eval = _make_opaque_callable(_guarded_eval)
