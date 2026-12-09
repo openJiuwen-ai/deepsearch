@@ -35,6 +35,9 @@ services:
       # （.env.example 中 BACKEND_PORT=6000 面向本地源码运行，容器内以 8000 为准）
       BACKEND_PORT: "8000"
       HOST: "0.0.0.0"
+      # 非回环绑定必须配置 API_AUTH_TOKEN，否则后端启动期拒绝启动（fail closed）。
+      # 在 docker/.env 中设置 API_AUTH_TOKEN（参见 ../.env.example），取自宿主环境亦可。
+      API_AUTH_TOKEN: "${API_AUTH_TOKEN:-}"
       # 最小栈：显式强制 sqlite + in_memory（防止被 .env 中的其他配置覆盖）
       DB_TYPE: sqlite
       CHECKPOINTER_TYPE: in_memory

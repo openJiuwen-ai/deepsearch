@@ -121,6 +121,9 @@ services:
     environment:
       BACKEND_PORT: "8000"
       HOST: "0.0.0.0"
+      # 非回环绑定必须配置 API_AUTH_TOKEN，否则后端启动期拒绝启动（fail closed）。
+      # 在 docker/.env 中设置 API_AUTH_TOKEN（参见 ../.env.example），取自宿主环境亦可。
+      API_AUTH_TOKEN: "${API_AUTH_TOKEN:-}"
       # 完整栈：MySQL 元数据 + persistence 会话 + Milvus 向量知识库（服务名即容器内 DNS）
       DB_TYPE: mysql
       DB_HOST: mysql

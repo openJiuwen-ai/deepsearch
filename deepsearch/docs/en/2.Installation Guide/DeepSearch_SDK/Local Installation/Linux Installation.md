@@ -95,7 +95,7 @@ Ensure the machine meets:
   cp .env.example .env
   ```
 
-  > **Note**: `HOST` / `BACKEND_PORT` default to `0.0.0.0` / `8000` if unset. Encode special characters in `DB_PASSWORD` per the [special character table](#linux-special-char).
+  > **Note**: `HOST` / `BACKEND_PORT` default to `127.0.0.1` (localhost only) / `8000` if unset. To bind a non-loopback address (e.g. `0.0.0.0`), you must also set `API_AUTH_TOKEN`, otherwise the server refuses to start. Encode special characters in `DB_PASSWORD` per the [special character table](#linux-special-char).
 
   ```env
    BACKEND_PORT=6000

@@ -3,13 +3,22 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
 import re
 from enum import IntEnum
-from pathlib import PureWindowsPath
 from typing import Annotated, Any, Dict, Literal, Optional
 
-from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 
 # ==================== 模型配置（知识库/DeepSearch 请求体用） ====================
+
+# space_id/kb_id 会作为本地存储目录名使用，必须与
+# server/local_retrieval/core/manager/knowledge_base.py 的 STORAGE_ID_PATTERN 保持一致，
+# 否则会出现「创建成功但上传/删除 400」的契约分叉。
+STORAGE_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+StorageId = Annotated[
+    str,
+    StringConstraints(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9_-]+$"),
+]
 
 
 class LLMConfig(BaseModel):
@@ -53,50 +62,9 @@ def validate_kb_name(name: str) -> str:
     return name
 
 
-# space_id / kb_id 会直接成为 data/knowledge_base 下的目录名，因此不允许路径分隔符和控制字符
-INVALID_PATH_SEGMENT_CHARS = re.compile(r'[/\\\x00-\x1f]')
-
-
-def validate_kb_path_segment(value: str) -> str:
-    """验证会拼入文件路径的标识符（space_id / kb_id）
-
-    拒绝目录引用（. / ..）、路径分隔符、控制字符和 Windows 盘符，
-    以及以空格或点结尾的名字（Windows 会忽略目录名结尾的空格和点，
-    "foo."、"foo " 会与 foo 落到同一目录，".. "、"..." 会落到上级目录），
-    保证标识符只能是存储根目录下的单个目录名。
-    """
-    # 只对副本 rstrip，带尾部空格/点的原值直接拒绝，不改写成去掉后的名字；
-    # "."、".."、".. "、". "、"..." 去尾后与原值不同，也在此一并拒绝
-    trimmed = value.rstrip(" .")
-    is_invalid_path_segment = (
-        trimmed != value
-        or not trimmed
-        or INVALID_PATH_SEGMENT_CHARS.search(value)
-        or PureWindowsPath(value).drive
-    )
-    if is_invalid_path_segment:
-        raise ValueError(
-            "不能包含路径分隔符或控制字符，也不能是绝对路径、盘符或 . / ..，且不能以空格或点结尾"
-        )
-
-    return value
-
-
-SpaceId = Annotated[
-    str,
-    Field(min_length=1, max_length=100, description="空间ID"),
-    AfterValidator(validate_kb_path_segment),
-]
-KbId = Annotated[
-    str,
-    Field(min_length=1, max_length=100, description="知识库ID"),
-    AfterValidator(validate_kb_path_segment),
-]
-
-
 class KnowledgeBaseCreate(BaseModel):
     """创建知识库请求"""
-    space_id: SpaceId
+    space_id: StorageId = Field(..., description="空间ID")
     name: str = Field(..., min_length=1, max_length=100, description="知识库名称")
     description: Optional[str] = Field(None, max_length=2000, description="知识库描述")
     embed_model_config: EmbedModelConfig = Field(..., description="Embedding 模型配置")
@@ -120,14 +88,14 @@ class KnowledgeBaseResponseCreate(BaseModel):
 
 class KnowledgeBaseGet(BaseModel):
     """获取/删除知识库请求"""
-    space_id: SpaceId
-    kb_id: KbId
+    space_id: StorageId = Field(..., description="空间ID")
+    kb_id: StorageId = Field(..., description="知识库ID")
 
 
 class KnowledgeBaseUpdateRequest(BaseModel):
     """更新知识库请求"""
-    space_id: SpaceId
-    kb_id: KbId
+    space_id: StorageId = Field(..., description="空间ID")
+    kb_id: StorageId = Field(..., description="知识库ID")
     name: str = Field(..., min_length=1, max_length=100, description="新的名字")
     desc: str = Field(..., description="新的描述")
     embed_model_config: EmbedModelConfig = Field(..., description="Embedding 模型配置")
@@ -157,8 +125,8 @@ class KnowledgeBaseInfo(BaseModel):
 
 class DocumentUploadRequest(BaseModel):
     """文档上传请求（表单字段）"""
-    space_id: SpaceId
-    kb_id: KbId
+    space_id: StorageId = Field(..., description="空间ID")
+    kb_id: StorageId = Field(..., description="知识库ID")
     metadata: Optional[Dict[str, Any]] = Field(None, description="文档元数据（可选）")
 
 
@@ -182,7 +150,7 @@ class DocumentUploadBatchResponse(BaseModel):
 
 class KnowledgeBaseSearchRequest(BaseModel):
     """知识库查询请求"""
-    space_id: SpaceId
+    space_id: StorageId = Field(..., description="空间ID")
     query: str = Field(..., min_length=1, max_length=500, description="查询词（查询词完整出现在知识库名称或描述中，大小写不敏感）")
     page: Optional[int] = Field(1, ge=1, description="页码，从1开始")
     page_size: Optional[int] = Field(10, ge=1, le=100, description="每页大小，最大100")
@@ -199,7 +167,7 @@ class KnowledgeBaseSearchResponse(BaseModel):
 
 class KnowledgeBaseListRequest(BaseModel):
     """知识库列表请求"""
-    space_id: SpaceId
+    space_id: StorageId = Field(..., description="空间ID")
     page: int = Field(1, ge=1, description="页码，默认1")
     size: int = Field(10, ge=1, le=100, description="每页大小，默认10")
 
@@ -228,15 +196,15 @@ class KnowledgeBaseListResponse(BaseModel):
 
 class DocumentGetRequest(BaseModel):
     """获取文档状态请求"""
-    space_id: SpaceId
-    kb_id: KbId
+    space_id: StorageId = Field(..., description="空间ID")
+    kb_id: StorageId = Field(..., description="知识库ID")
     doc_id: str = Field(..., min_length=1, max_length=100, description="文档ID")
 
 
 class DocumentStatusRequest(BaseModel):
     """批量查询文档状态请求"""
-    space_id: SpaceId
-    kb_id: KbId
+    space_id: StorageId = Field(..., description="空间ID")
+    kb_id: StorageId = Field(..., description="知识库ID")
     doc_id_list: list[str] = Field(..., min_items=1, description="文档ID列表")
 
 
@@ -277,8 +245,8 @@ class IndexingStrategy(BaseModel):
 
 class DocumentProcessRequest(BaseModel):
     """文档处理请求"""
-    space_id: SpaceId
-    kb_id: KbId
+    space_id: StorageId = Field(..., description="空间ID")
+    kb_id: StorageId = Field(..., description="知识库ID")
     doc_id_list: list[str] = Field(..., min_items=1, description="文档ID列表（UUID列表）")
     parsing_strategy: ParsingStrategy = Field(..., description="解析策略")
     segmentation_strategy: SegmentationStrategy = Field(..., description="分段策略")
@@ -306,8 +274,8 @@ class DocumentProcessResponse(BaseModel):
 
 class DocumentListRequest(BaseModel):
     """文档列表请求"""
-    space_id: SpaceId
-    kb_id: KbId
+    space_id: StorageId = Field(..., description="空间ID")
+    kb_id: StorageId = Field(..., description="知识库ID")
     page: int = Field(1, ge=1, description="页码，默认1")
     size: int = Field(10, ge=1, le=100, description="每页大小，默认10")
 
@@ -331,8 +299,8 @@ class DocumentListResponse(BaseModel):
 
 class DocumentUpdateRequest(BaseModel):
     """更新文档请求"""
-    space_id: SpaceId
-    kb_id: KbId
+    space_id: StorageId = Field(..., description="空间ID")
+    kb_id: StorageId = Field(..., description="知识库ID")
     document_id: str = Field(..., min_length=1, max_length=100, description="文档ID")
     document_name: str = Field(..., min_length=1, max_length=150, description="新的名字（文件名部分最多100字符，加上扩展名最多150字符）")
     
@@ -363,15 +331,15 @@ class DocumentUpdateRequest(BaseModel):
 
 class DocumentDeleteRequest(BaseModel):
     """删除文档请求（支持批量删除）"""
-    space_id: SpaceId
-    kb_id: KbId
+    space_id: StorageId = Field(..., description="空间ID")
+    kb_id: StorageId = Field(..., description="知识库ID")
     document_ids: list[str] = Field(..., min_items=1, description="文档ID列表")
 
 
 class TaskProgressRequest(BaseModel):
     """任务进度查询请求"""
-    space_id: SpaceId
-    kb_id: KbId
+    space_id: StorageId = Field(..., description="空间ID")
+    kb_id: StorageId = Field(..., description="知识库ID")
     task_id: str = Field(..., min_length=1, description="任务ID")
 
 

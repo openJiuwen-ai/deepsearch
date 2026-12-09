@@ -21,7 +21,6 @@ from server.schemas.knowledge_base import (
     DocumentStatusRequest,
     DocumentUpdateRequest,
     DocumentUploadBatchResponse,
-    KbId,
     KnowledgeBaseCreate,
     KnowledgeBaseGet,
     KnowledgeBaseListRequest,
@@ -30,7 +29,7 @@ from server.schemas.knowledge_base import (
     KnowledgeBaseSearchRequest,
     KnowledgeBaseSearchResponse,
     KnowledgeBaseUpdateRequest,
-    SpaceId,
+    StorageId,
     TaskProgressRequest,
     TaskProgressResponse,
 )
@@ -144,8 +143,8 @@ async def knowledge_base_update(
 
 @knowledge_base_router.post("/upload", response_model=ResponseModel[DocumentUploadBatchResponse])
 async def knowledge_base_upload_documents(
-        space_id: Annotated[SpaceId, Form(description="空间ID")],
-        kb_id: Annotated[KbId, Form(description="知识库ID")],
+        space_id: Annotated[StorageId, Form(description="空间ID")],
+        kb_id: Annotated[StorageId, Form(description="知识库ID")],
         files: List[UploadFile] = File(..., description="要上传的文件列表（支持多文件）"),
         metadata: Optional[str] = Form(None, description="文档元数据（JSON字符串，可选）"),
 ):

@@ -29,7 +29,6 @@ from server.schemas.knowledge_base import (
     ParsingStrategy,
     SegmentationStrategy,
     TaskProgressRequest,
-    validate_kb_path_segment,
 )
 
 # Windows 会忽略目录名结尾的空格和点："foo." / "foo " 与 "foo" 落到同一目录，
@@ -46,10 +45,14 @@ UNSAFE_IDENTIFIERS = [
     r"C:\outside",
     r"\\server\share",
     "space\x00id",
+    "kb.1",
+    ".hidden",
+    "a..b",
+    "空间1",
     *TRAILING_DOT_OR_SPACE_IDENTIFIERS,
 ]
 
-SAFE_IDENTIFIERS = ["space-1", "space_1", "kb.1", ".hidden", "a..b", "空间1"]
+SAFE_IDENTIFIERS = ["space-1", "space_1", "kb-1"]
 
 # 触及文件系统的用例只用相对值；绝对路径由各测试基于 tmp_path 构造，
 # 这样即使校验失效，目录也只会落在测试临时目录内
@@ -119,7 +122,7 @@ def _request_kwargs(identifier: str):
 @pytest.fixture
 def knowledge_base_root(tmp_path, monkeypatch):
     root = tmp_path / "backend" / "data" / "knowledge_base"
-    monkeypatch.setattr(kb_manager, "_knowledge_base_root", lambda: root)
+    monkeypatch.setattr(kb_manager, "_kb_storage_root", lambda: root)
     return root
 
 
@@ -147,21 +150,14 @@ def _mock_knowledge_base_repository(monkeypatch):
 
 
 @pytest.mark.parametrize("identifier", UNSAFE_IDENTIFIERS)
-def test_validate_kb_path_segment_rejects_path_like_identifiers(identifier):
-    with pytest.raises(ValueError, match="路径分隔符"):
-        validate_kb_path_segment(identifier)
+def test_validate_storage_identifier_rejects_path_like_identifiers(identifier):
+    with pytest.raises(ValueError, match="only"):
+        kb_manager._validate_storage_identifier(identifier, "space_id")
 
 
 @pytest.mark.parametrize("identifier", SAFE_IDENTIFIERS)
-def test_validate_kb_path_segment_keeps_plain_identifiers(identifier):
-    assert validate_kb_path_segment(identifier) == identifier
-
-
-@pytest.mark.parametrize("identifier", TRAILING_DOT_OR_SPACE_IDENTIFIERS)
-def test_validate_kb_path_segment_rejects_trailing_space_or_dot(identifier):
-    # 原值直接拒绝，而不是悄悄改成 rstrip 后的名字
-    with pytest.raises(ValueError, match="空格或点结尾"):
-        validate_kb_path_segment(identifier)
+def test_validate_storage_identifier_keeps_plain_identifiers(identifier):
+    assert kb_manager._validate_storage_identifier(identifier, "space_id") == identifier
 
 
 @pytest.mark.parametrize("identifier", UNSAFE_IDENTIFIERS)
@@ -201,7 +197,7 @@ def test_get_storage_path_rejects_symlink_escaping_knowledge_base_root(tmp_path,
     outside.mkdir()
     (knowledge_base_root / "space-1").symlink_to(outside, target_is_directory=True)
 
-    with pytest.raises(ValueError, match="escapes"):
+    with pytest.raises(ValueError, match="Invalid knowledge base storage path"):
         kb_manager._get_storage_path("space-1", "kb-1")
 
     assert list(outside.iterdir()) == []
@@ -283,7 +279,7 @@ async def test_knowledge_base_delete_removes_local_directory_inside_root(knowled
 
 
 @pytest.mark.asyncio
-async def test_knowledge_base_delete_skips_local_cleanup_for_unsafe_legacy_record(
+async def test_knowledge_base_delete_rejects_unsafe_legacy_record(
     knowledge_base_root, monkeypatch
 ):
     outside_dir = knowledge_base_root.parent / "outside" / "kb-1"
@@ -295,7 +291,7 @@ async def test_knowledge_base_delete_skips_local_cleanup_for_unsafe_legacy_recor
 
     response = await kb_manager.knowledge_base_delete(request)
 
-    assert response.code == status.HTTP_200_OK
+    assert response.code == status.HTTP_400_BAD_REQUEST
     assert (outside_dir / "keep.txt").read_text() == "content"
 
 

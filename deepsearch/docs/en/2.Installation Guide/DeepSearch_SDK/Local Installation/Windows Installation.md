@@ -100,7 +100,7 @@ Install dependencies first, then clone and configure.
 
 * Edit `.env` (do not wipe unrelated keys):
 
-  > **Note**: `HOST` and `BACKEND_PORT` are the API bind address and port. If unset, default host is `0.0.0.0` and port `8000`.  
+  > **Note**: `HOST` and `BACKEND_PORT` are the API bind address and port. If unset, default host is `127.0.0.1` (localhost only) and port `8000`. To bind a non-loopback address (e.g. `0.0.0.0`), you must also set `API_AUTH_TOKEN`, otherwise the server refuses to start.  
   > Set `DB_*` to your MySQL instance. If the password has special characters, URL-encode them per the [special character table](#windows-special-char).
 
   ```env
