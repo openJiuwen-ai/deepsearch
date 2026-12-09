@@ -142,13 +142,15 @@ async def _extract_space_ids(request: Request) -> list[str]:
                 parsed.get_content_subtype() == "json"
                 or parsed.get_content_subtype().endswith("+json")
             )
-        except (UnicodeError, ValueError):
+        except ValueError:
             # Starlette 的 header 值经 latin-1 解码，可含 obs-text（0x80-0xFF）
-            # 非 ASCII 字节，Message.__setitem__ 按 ascii 编码会抛
-            # UnicodeEncodeError（FastAPI 同源解析处将其包装为 400，依赖内
-            # 不包装会冒泡成 500）。按 fail-closed 处理：仍按 JSON 尝试解析
-            # body，越权 space_id 照常被拦；body 非 JSON 时 FastAPI 侧同样
-            # 解析失败返回 422/400，语义一致。
+            # 非 ASCII 字节：Python 3.11 及以下 Message.__setitem__ 按 ascii
+            # 编码会抛 UnicodeEncodeError（FastAPI 同源解析处将其包装为 400，
+            # 依赖内不包装会冒泡成 500）。UnicodeEncodeError 是 ValueError 的
+            # 子类，此处单捕 ValueError 即可同时覆盖（避免同类异常重复捕获）。
+            # 按 fail-closed 处理：仍按 JSON 尝试解析 body，越权 space_id 照
+            # 常被拦；body 非 JSON 时 FastAPI 侧同样解析失败返回 422/400，
+            # 语义一致。
             logger.debug("[AUTH] Unparseable Content-Type header: %r", content_type_value)
             is_json_body = True
     if is_json_body:
