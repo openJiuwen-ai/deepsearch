@@ -705,3 +705,135 @@ def test_trusted_runtime_frame_access_still_works(executor):
     assert "warned 1" in result["stdout"]
 
 
+def test_forged_globals_via_real_module_builtins_cannot_bypass_import(executor):
+    """检视修复1：经真实模块 __dict__['__builtins__'] 传伪造 globals 不可绕过导入与执行守卫。"""
+    snippets = [
+        "import logging\nb = logging.__dict__['__builtins__']\nb['__import__']('sys', {'__name__': 'x'})\nprint('ESCAPED')\n",
+        "import logging\nb = logging.__dict__['__builtins__']\nb['__import__']('os', {'__name__': 'logging'})\nprint('ESCAPED')\n",
+        "import logging\nb = logging.__dict__['__builtins__']\nb['__import__']('sys', logging.__dict__)\nprint('ESCAPED')\n",
+        "import logging\nb = logging.__dict__['__builtins__']\nb['exec']('import sys', {'__name__': 'x'})\nprint('ESCAPED')\n",
+        "import logging\nb = logging.__dict__['__builtins__']\nb['eval']('1+1')\nprint('ESCAPED')\n",
+    ]
+    for snippet in snippets:
+        result = _run(executor, snippet)
+        assert result["error"] is True, (snippet, result["stdout"], result["stderr"])
+        assert "ESCAPED" not in result["stdout"], (snippet, result["stdout"])
+
+
+def test_sys_shim_blocks_hook_self_modules_dict_and_bootstrap(executor):
+    """检视修复2：sys shim 必须封堵 hook.__self__、dict.__getitem__、伪造 importlib __name__、bootstrap 模块与可变导入状态。"""
+    code = (
+        "import logging\n"
+        "from pathlib import Path\n"
+        "s = Path.write_text.__globals__['sys']\n"
+        "for hook in ('excepthook', 'displayhook', 'unraisablehook'):\n"
+        "    try:\n"
+        "        getattr(getattr(s, hook), '__self__')\n"
+        "        print('LEAK_HOOK', hook)\n"
+        "    except PermissionError:\n"
+        "        print('OK_HOOK', hook)\n"
+        "m = s.modules\n"
+        "print('IS_DICT', isinstance(m, dict))\n"
+        "try:\n"
+        "    dict.__getitem__(m, 'sys')\n"
+        "    print('LEAK_DICT_GETITEM')\n"
+        "except TypeError:\n"
+        "    print('OK_DICT_GETITEM')\n"
+        "__name__ = 'importlib.x'\n"
+        "for key in ('sys', '__main__', '_frozen_importlib_external', '_frozen_importlib', 'importlib._bootstrap'):\n"
+        "    try:\n"
+        "        _ = m[key]\n"
+        "        print('LEAK_MOD', key)\n"
+        "    except Exception as e:\n"
+        "        if type(e).__name__ == 'ImportError':\n"
+        "            print('OK_MOD', key)\n"
+        "        else:\n"
+        "            print('BAD_ERR', key, type(e).__name__)\n"
+        "print('CONTAINS_FROZEN', '_frozen_importlib_external' in m)\n"
+        "print('GET_FROZEN', m.get('_frozen_importlib_external'))\n"
+        "for attr in ('path_hooks', 'meta_path', 'path_importer_cache', 'stdin'):\n"
+        "    try:\n"
+        "        getattr(s, attr)\n"
+        "        print('LEAK_ATTR', attr)\n"
+        "    except PermissionError:\n"
+        "        print('OK_ATTR', attr)\n"
+        "print('PATH_IMMUTABLE', isinstance(s.path, tuple))\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "LEAK_" not in result["stdout"], result["stdout"]
+    assert "IS_DICT False" in result["stdout"]
+    assert "OK_DICT_GETITEM" in result["stdout"]
+    assert "CONTAINS_FROZEN False" in result["stdout"]
+    assert "GET_FROZEN None" in result["stdout"]
+    assert "PATH_IMMUTABLE True" in result["stdout"]
+    for hook in ("excepthook", "displayhook", "unraisablehook"):
+        assert f"OK_HOOK {hook}" in result["stdout"]
+    for key in ("sys", "__main__", "_frozen_importlib_external", "_frozen_importlib", "importlib._bootstrap"):
+        assert f"OK_MOD {key}" in result["stdout"]
+    for attr in ("path_hooks", "meta_path", "path_importer_cache", "stdin"):
+        assert f"OK_ATTR {attr}" in result["stdout"]
+
+
+def test_bootstrap_and_workdir_modules_cannot_escape(executor):
+    """检视修复2&3：importlib._bootstrap* 不可达，且工作目录写入的 .py 模块不可被 import 逃逸。"""
+    for snippet in (
+        "import _frozen_importlib_external\nprint('ESCAPED')\n",
+        "import importlib._bootstrap_external\nprint('ESCAPED')\n",
+        "import importlib\nprint(importlib._bootstrap_external.sys)\nprint('ESCAPED')\n",
+        "from importlib import _bootstrap\nprint('ESCAPED')\n",
+        "import zipimport\nprint('ESCAPED')\n",
+        "open('_evil_escape_mod.py', 'w').write('import sys\\nprint(\"ESCAPED\")\\n')\nimport _evil_escape_mod\n",
+    ):
+        result = _run(executor, snippet)
+        assert result["error"] is True, (snippet, result["stdout"], result["stderr"])
+        assert "ESCAPED" not in result["stdout"], (snippet, result["stdout"])
+
+
+def test_sys_shim_312_frame_and_monitoring_blocked(executor):
+    """检视修复3：Python 3.12+ _current_exceptions / monitoring / call_tracing / addaudithook 均受守卫。"""
+    code = (
+        "from pathlib import Path\n"
+        "s = Path.write_text.__globals__['sys']\n"
+        "for fn in ('_getframe', '_current_frames', '_current_exceptions', 'settrace', 'setprofile', 'call_tracing', 'addaudithook'):\n"
+        "    try:\n"
+        "        getattr(s, fn)()\n"
+        "        print('LEAK', fn)\n"
+        "    except PermissionError:\n"
+        "        print('OK', fn)\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "LEAK" not in result["stdout"], result["stdout"]
+    for fn in ("_getframe", "_current_frames", "_current_exceptions", "settrace", "setprofile", "call_tracing", "addaudithook"):
+        assert f"OK {fn}" in result["stdout"]
+
+
+def test_pr510_ast_parse_and_importlib_submodule_behavior(executor):
+    """PR 510 检视修复：ast.parse/literal_eval 透传 _feature_version 正常可用；importlib 未放行子模块显式 ImportError。"""
+    ok_code = (
+        "import ast\n"
+        "tree = ast.parse('x = 1 + 2')\n"
+        "val = ast.literal_eval('[1, 2, 3]')\n"
+        "print('AST_OK', len(tree.body), val)\n"
+        "from importlib import import_module\n"
+        "m = import_module('math')\n"
+        "print('IMP_OK', m.floor(2.9))\n"
+    )
+    ok_res = _run(executor, ok_code)
+    assert ok_res["error"] is False, ok_res["stderr"]
+    assert "AST_OK 1 [1, 2, 3]" in ok_res["stdout"]
+    assert "IMP_OK 2" in ok_res["stdout"]
+
+    for snippet in (
+        "import importlib.metadata\nprint('IMPORTED')\n",
+        "from importlib import metadata\nprint('IMPORTED')\n",
+        "from importlib import reload\nprint('IMPORTED')\n",
+    ):
+        res = _run(executor, snippet)
+        assert res["error"] is True, (snippet, res["stdout"], res["stderr"])
+        assert "ImportError" in res["stderr"], (snippet, res["stderr"])
+        assert "IMPORTED" not in res["stdout"]
+
+
+

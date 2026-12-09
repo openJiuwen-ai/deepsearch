@@ -301,6 +301,59 @@ if _resource_mod is not None:
 # 只看原始字符串会漏掉 asyncio.subprocess 这类子模块条目。
 _orig_import = builtins.__import__
 _orig_import_module = importlib.import_module
+_orig_eval = builtins.eval
+_orig_exec = builtins.exec
+_orig_compile = builtins.compile
+_real_gcd_import = getattr(getattr(importlib, "_bootstrap", None), "_gcd_import", None)
+_real_invalidate_caches = importlib.invalidate_caches
+
+# 预加载完成后移除 sys.path 中的工作目录 / 空串 / 当前目录，防止用户代码往
+# 工作目录写入 .py 文件后通过 import 加载从而绕过受限命名空间。
+_cwd_real = os.path.realpath(os.getcwd())
+_workdir_real = os.path.realpath(_working_dir)
+if os.name == "nt":
+    _cwd_real = os.path.normcase(_cwd_real)
+    _workdir_real = os.path.normcase(_workdir_real)
+_filtered_sys_path = []
+for _sp in sys.path:
+    if _sp in ("", "."):
+        continue
+    _sp_real = os.path.realpath(_sp)
+    if os.name == "nt":
+        _sp_real = os.path.normcase(_sp_real)
+    if _sp_real in (_cwd_real, _workdir_real):
+        continue
+    _filtered_sys_path.append(_sp)
+sys.path[:] = _filtered_sys_path
+del _cwd_real, _workdir_real, _filtered_sys_path, _sp
+
+# 捕获受信任库目录（stdlib + site-packages）与引导期已加载模块字典身份，
+# 用于不依赖可伪造 globals 参数的真实调用帧鉴权。
+_TRUSTED_ORIGIN_DIRS = []
+_os_file_dir = os.path.dirname(getattr(_os, "__file__", "") or "")
+if _os_file_dir and os.path.isdir(_os_file_dir):
+    _rp = os.path.realpath(_os_file_dir)
+    _TRUSTED_ORIGIN_DIRS.append(os.path.normcase(_rp) if os.name == "nt" else _rp)
+try:
+    import site as _site_mod
+    for _sp_cand in list(_site_mod.getsitepackages() or ()) + [_site_mod.getusersitepackages()]:
+        if _sp_cand and os.path.isdir(_sp_cand):
+            _rp = os.path.realpath(_sp_cand)
+            _TRUSTED_ORIGIN_DIRS.append(os.path.normcase(_rp) if os.name == "nt" else _rp)
+except Exception:
+    pass
+_TRUSTED_ORIGIN_DIRS = tuple(dict.fromkeys(_TRUSTED_ORIGIN_DIRS))
+del _os_file_dir
+
+_REAL_SYS = sys
+_REAL_GETFRAME = sys._getframe
+_BOOTSTRAP_TRUSTED_DICT_IDS = set()
+for _boot_mod in list(_REAL_SYS.modules.values()):
+    if _boot_mod is not None:
+        _boot_dict = getattr(_boot_mod, "__dict__", None)
+        if isinstance(_boot_dict, dict):
+            _BOOTSTRAP_TRUSTED_DICT_IDS.add(id(_boot_dict))
+del _boot_mod, _boot_dict
 
 
 def _absolute_module_name(name, package=None, level=0):
@@ -478,8 +531,8 @@ def _init_c_proxy_factory():
         cls_holder = []
         g_call = {"__builtins__": {}, "_cf": cf_call}
         g_attr = {"__builtins__": {}, "_cf": cf_attr, "_cls": cls_holder}
-        exec(_CALL_SRC, g_call)
-        exec(_GETATTR_SRC, g_attr)
+        _orig_exec(_CALL_SRC, g_call)
+        _orig_exec(_GETATTR_SRC, g_attr)
         cls = _ProxyMeta(
             cls_name,
             (),
@@ -518,10 +571,125 @@ def _init_c_proxy_factory():
 
         return _build_proxy_class("_ValueProxy", _call_deny, _attr_lookup)
 
-    return _make_opaque_callable, _make_value_proxy
+    def _make_mapping_proxy(real_mapping, is_blocked_fn, overrides=None):
+        """构造非 dict 子类的 C 级只读映射代理，阻断 dict.__getitem__ 绕过。"""
+        _overrides = overrides or {}
+        cf_call = _make_cfunc(
+            lambda *a, **kw: (_ for _ in ()).throw(
+                PermissionError("This sandbox mapping proxy is not callable.")
+            ),
+            b"_sandbox_map_call",
+        )
+
+        def _get_item(key):
+            if is_blocked_fn(key):
+                raise _build_sanitized_exception(
+                    ImportError(f"Access to module '{key}' is blocked in sandbox.")
+                ) from None
+            if key in _overrides:
+                return _overrides[key]
+            return real_mapping[key]
+
+        def _contains(key):
+            if is_blocked_fn(key):
+                return False
+            return bool(key in real_mapping)
+
+        def _safe_get(key, default=None):
+            if is_blocked_fn(key):
+                return default
+            if key in _overrides:
+                return _overrides[key]
+            return real_mapping.get(key, default)
+
+        def _safe_keys():
+            return tuple(k for k in list(real_mapping.keys()) if not is_blocked_fn(k))
+
+        def _safe_len():
+            return len(_safe_keys())
+
+        def _safe_iter():
+            return iter(_safe_keys())
+
+        _methods = {
+            "get": _make_opaque_callable(_safe_get),
+            "keys": _make_opaque_callable(_safe_keys),
+        }
+
+        def _attr_lookup(name):
+            try:
+                return _methods[name]
+            except KeyError:
+                raise PermissionError(
+                    "'%s' is not allowed on sandbox mapping proxy." % name
+                ) from None
+
+        cf_attr = _make_cfunc(_attr_lookup, b"_sandbox_map_attr")
+        cf_getitem = _make_cfunc(_get_item, b"_sandbox_map_getitem")
+        cf_contains = _make_cfunc(_contains, b"_sandbox_map_contains")
+        cf_len = _make_cfunc(_safe_len, b"_sandbox_map_len")
+        cf_iter = _make_cfunc(_safe_iter, b"_sandbox_map_iter")
+
+        cls_holder = []
+        g_call = {"__builtins__": {}, "_cf": cf_call}
+        g_attr = {"__builtins__": {}, "_cf": cf_attr, "_cls": cls_holder}
+        g_getitem = {"__builtins__": {}, "_cf": cf_getitem}
+        g_contains = {"__builtins__": {}, "_cf": cf_contains}
+        g_len = {"__builtins__": {}, "_cf": cf_len}
+        g_iter = {"__builtins__": {}, "_cf": cf_iter}
+        _orig_exec(_CALL_SRC, g_call)
+        _orig_exec(_GETATTR_SRC, g_attr)
+        _orig_exec(
+            "def _proxy_getitem(self, key):\n"
+            "    ok, val = _cf(key)\n"
+            "    if ok:\n"
+            "        return val\n"
+            "    raise val\n",
+            g_getitem,
+        )
+        _orig_exec(
+            "def _proxy_contains(self, key):\n"
+            "    ok, val = _cf(key)\n"
+            "    if ok:\n"
+            "        return val\n"
+            "    raise val\n",
+            g_contains,
+        )
+        _orig_exec(
+            "def _proxy_len(self):\n"
+            "    ok, val = _cf()\n"
+            "    if ok:\n"
+            "        return val\n"
+            "    raise val\n",
+            g_len,
+        )
+        _orig_exec(
+            "def _proxy_iter(self):\n"
+            "    ok, val = _cf()\n"
+            "    if ok:\n"
+            "        return val\n"
+            "    raise val\n",
+            g_iter,
+        )
+        cls = _ProxyMeta(
+            "_ReadOnlyModulesProxy",
+            (),
+            {
+                "__call__": g_call["_proxy_call"],
+                "__getattribute__": g_attr["_proxy_getattr"],
+                "__getitem__": g_getitem["_proxy_getitem"],
+                "__contains__": g_contains["_proxy_contains"],
+                "__len__": g_len["_proxy_len"],
+                "__iter__": g_iter["_proxy_iter"],
+            },
+        )
+        cls_holder.append(cls)
+        return cls()
+
+    return _make_opaque_callable, _make_value_proxy, _make_mapping_proxy
 
 
-_make_opaque_callable, _make_value_proxy = _init_c_proxy_factory()
+_make_opaque_callable, _make_value_proxy, _make_mapping_proxy = _init_c_proxy_factory()
 # ctypes 仅在工厂构造期需要，之后从 sys.modules 移除（用户 import 另有拦截）。
 for _c_proxy_mod_name in ("ctypes", "_ctypes"):
     sys.modules.pop(_c_proxy_mod_name, None)
@@ -537,28 +705,106 @@ def _deny_restricted_module(name):
 # 用户命名空间额外禁入的模块：真实 os / sys / io 模块的元属性
 # （__spec__、__loader__、sys.modules['__main__'] 等）可被用来绕过沙箱
 # 内的其它限制；__main__ 即 worker 引导脚本，其全局命名空间内含原始
-# open、真实 builtins 等敏感引用。预加载的第三方库内部仍会自由使用
-# os/sys/io，因此该限制只对用户代码生效（通过用户命名空间的 __name__
-# 沙箱标记区分调用方；importlib.import_module 入口无调用方信息，按
-# fail-closed 处理）。
-_USER_EXTRA_RESTRICTED = frozenset({"os", "sys", "io", "_io", "__main__"})
+# open、真实 builtins 等敏感引用；_frozen_importlib* / _imp / zipimport
+# 是导入机制 C 级实现层。预加载的第三方库内部仍会自由使用 os/sys/io，
+# 因此该限制只对用户代码生效——判定依据是真实调用帧 f_globals 的对象
+# 身份（引导期捕获的模块字典集合 / 注册表 + 可信来源目录），而非任何
+# 可被用户伪造的 globals 参数（详见 _is_trusted_caller_frame）。
+_USER_EXTRA_RESTRICTED = frozenset({
+    "os", "sys", "io", "_io", "__main__",
+    "_frozen_importlib", "_frozen_importlib_external", "_imp", "zipimport",
+})
+_USER_EXTRA_DOTTED = frozenset({
+    "importlib._bootstrap",
+    "importlib._bootstrap_external",
+    "importlib.machinery",
+})
 _INJECTED_SAFE_TOP_MODULES = frozenset({"json", "math", "re", "matplotlib", "numpy", "pandas", "seaborn"})
 _SANDBOX_USER_MARKER = "__sandbox_user_code__"
 _SANDBOX_RUNTIME = {}
 
 
-def _check_user_import(absolute_name, globals_dict):
-    """用户代码额外禁入模块校验。
+def _is_user_extra_restricted(absolute_name):
+    _parts = _name_parts(absolute_name)
+    if not _parts:
+        return False
+    if _parts[0] in _USER_EXTRA_RESTRICTED:
+        return True
+    for _i in range(1, len(_parts) + 1):
+        if ".".join(_parts[:_i]) in _USER_EXTRA_DOTTED:
+            return True
+    return False
 
-    globals_dict 为 None 时（importlib.import_module 等不携带调用方信息的
-    入口）无法区分调用方，按用户代码处理（fail-closed）。
+
+def _is_trusted_origin(path):
+    if not path or not isinstance(path, str):
+        return False
+    if path in ("built-in", "frozen") or path.startswith("<frozen "):
+        return True
+    _rp = os.path.realpath(path)
+    if os.name == "nt":
+        _rp = os.path.normcase(_rp)
+    return any(_rp == _d or _rp.startswith(_d + os.sep) for _d in _TRUSTED_ORIGIN_DIRS)
+
+
+def _is_trusted_caller_globals(g):
+    if not isinstance(g, dict):
+        return False
+    if id(g) in _BOOTSTRAP_TRUSTED_DICT_IDS:
+        return True
+    _mname = g.get("__name__")
+    if not isinstance(_mname, str) or not _mname or _mname == _SANDBOX_USER_MARKER:
+        return False
+    _mod = _REAL_SYS.modules.get(_mname)
+    if _mod is None or getattr(_mod, "__dict__", None) is not g:
+        return False
+    _spec = getattr(_mod, "__spec__", None)
+    _origin = getattr(_spec, "origin", None) if _spec is not None else getattr(_mod, "__file__", None)
+    if _is_trusted_origin(_origin):
+        _BOOTSTRAP_TRUSTED_DICT_IDS.add(id(g))
+        return True
+    return False
+
+
+def _is_trusted_caller_frame():
+    """基于真实调用栈帧身份判断调用方是否为受信任系统/库代码（忽略可伪造参数）。"""
+    try:
+        _f = _REAL_GETFRAME(1)
+    except ValueError:
+        return False
+    while _f is not None:
+        _cname = _f.f_code.co_name
+        # 跳过本模块内部守卫函数与 C 级转发壳，定位真实调用帧
+        if _cname in (
+            "_is_trusted_caller_frame", "_check_user_import", "_safe_import",
+            "_guarded_eval", "_guarded_exec", "_guarded_compile",
+            "_dispatch", "_proxy_call",
+        ):
+            _f = _f.f_back
+            continue
+        if _f.f_code.co_filename == "<sandbox>":
+            return False
+        return _is_trusted_caller_globals(_f.f_globals)
+    return False
+
+
+def _check_user_import(absolute_name, fromlist=None, enforce=False):
+    """用户代码额外禁入模块校验（不信任可伪造的 globals 参数）。
+
+    ``enforce=True`` 用于无调用方信息的用户命名空间专用入口（_user_import /
+    importlib.import_module），无条件按用户代码校验；``enforce=False`` 用于
+    真实 builtins 的 __import__ 代理（_safe_import），受信任库内部 import
+    放行，用户帧（含经真实模块 __builtins__ 转发来的伪造 globals 调用）
+    一律施加额外禁入名单。
     """
-    if globals_dict is None or (
-        isinstance(globals_dict, dict) and globals_dict.get("__name__") == _SANDBOX_USER_MARKER
-    ):
-        _parts = _name_parts(absolute_name)
-        if _parts and _parts[0] in _USER_EXTRA_RESTRICTED:
+    if enforce or not _is_trusted_caller_frame():
+        if _is_user_extra_restricted(absolute_name):
             _deny_restricted_module(absolute_name)
+        for _item in fromlist or ():
+            if isinstance(_item, str) and _item and _item != "*":
+                _sub = absolute_name + "." + _item
+                if _is_user_extra_restricted(_sub):
+                    _deny_restricted_module(_sub)
 
 
 def _check_import_target(absolute_name, fromlist=None):
@@ -576,12 +822,20 @@ def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
     if level and isinstance(globals, dict):
         _pkg = globals.get("__package__") or globals.get("__name__")
     _absolute_name = _absolute_module_name(name, _pkg, level)
-    _check_user_import(_absolute_name, globals)
+    _check_user_import(_absolute_name, fromlist=fromlist, enforce=False)
     _check_import_target(_absolute_name, fromlist)
     return _orig_import(name, globals, locals, fromlist, level)
 
 
 builtins.__import__ = _make_opaque_callable(_safe_import)
+
+
+def _build_safe_importlib_proxy():
+    return _make_value_proxy({
+        "__name__": "importlib",
+        "import_module": importlib.import_module,
+        "invalidate_caches": _make_opaque_callable(_real_invalidate_caches),
+    })
 
 
 def _user_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -599,10 +853,24 @@ def _user_import(name, globals=None, locals=None, fromlist=(), level=0):
         _pkg = globals.get("__package__") or globals.get("__name__")
     _absolute_name = _absolute_module_name(name, _pkg, level)
     _parts = _name_parts(_absolute_name)
-    if _parts and _parts[0] in _USER_EXTRA_RESTRICTED:
-        _deny_restricted_module(_absolute_name)
+    _check_user_import(_absolute_name, fromlist=fromlist, enforce=True)
     _check_import_target(_absolute_name, fromlist)
+    if _parts and _parts[0] == "importlib":
+        # importlib 仅开放 import_module / invalidate_caches 顶层白名单，
+        # 其余未放行子模块（如 importlib.metadata / resources / reload）显式拒绝，
+        # 避免导入"成功"却被静默替换为父级代理导致后续属性访问才报错。
+        if len(_parts) > 1:
+            _deny_restricted_module(_absolute_name)
+        for _item in fromlist or ():
+            if isinstance(_item, str) and _item and _item not in (
+                "import_module", "invalidate_caches", "__name__"
+            ):
+                _deny_restricted_module(f"importlib.{_item}")
     _mod = _orig_import(name, globals, locals, fromlist, level)
+    # importlib 仅暴露白名单接口（import_module/invalidate_caches），阻断
+    # importlib._bootstrap / _bootstrap_external / sys / reload。
+    if _parts and _parts[0] == "importlib":
+        return _build_safe_importlib_proxy()
     # 若用户导入的是已注入的科学计算或标准库模块（如 import matplotlib.pyplot as plt / import json），
     # 返回其白名单代理视图，防止通过 import 重新拿回带 plt.sys / __spec__ 的真实模块对象。
     if _parts and _parts[0] in _INJECTED_SAFE_TOP_MODULES:
@@ -624,9 +892,24 @@ def _user_import(name, globals=None, locals=None, fromlist=(), level=0):
 
 def _safe_import_module(name, package=None):
     _absolute_name = _absolute_module_name(name, package)
-    _check_user_import(_absolute_name, None)
+    _check_user_import(_absolute_name, enforce=True)
     _check_import_target(_absolute_name)
-    _mod = _orig_import_module(name, package)
+    if _real_gcd_import is not None:
+        _level = 0
+        _sname = str(name)
+        if _sname.startswith("."):
+            if not package:
+                raise TypeError(
+                    "the 'package' argument is required to perform "
+                    f"a relative import for {_sname!r}"
+                )
+            for _ch in _sname:
+                if _ch != ".":
+                    break
+                _level += 1
+        _mod = _real_gcd_import(_sname[_level:], package, _level)
+    else:
+        _mod = _orig_import_module(name, package)
     # 注意：importlib.import_module 也被受信任库（如 matplotlib 的 backend 加载）
     # 内部调用，这里绝不能返回代理视图——库代码对模块对象有真实调用约定
     # （type(x)(...)、hasattr 等），代理会破坏渲染路径。白名单代理只由
@@ -682,27 +965,34 @@ def _deny_module_access(key):
 # 类定义放在剥离全部 worker 引用的最小命名空间中执行：__getitem__ 抛出的
 # ImportError 的 traceback 帧可见 f_globals 仅有 C 级代理与 frozenset 数据，
 # 无法经 e.__traceback__.tb_frame.f_globals 回溯 worker 全局（Ryan#2 修复）。
-# 导入机制（importlib._bootstrap / _bootstrap_external）自己也通过 shim 的
-# sys.modules 读写模块注册表，必须放行受限条目；区分方式是检查调用帧的
-# __name__（用户帧是 _SANDBOX_USER_MARKER，必然不匹配）。
-# 尽早捕获原始 _getframe：后续 sys._getframe 会被替换为守卫版本。
-_REAL_SYS = sys
-_REAL_GETFRAME = sys._getframe
-_REAL_CURRENT_FRAMES = sys._current_frames
+# 导入机制（importlib._bootstrap / _bootstrap_external）自己也通过真实
+# sys.modules 读写模块注册表，必须放行受限条目；区分方式按调用帧
+# f_globals 对象身份对照引导期捕获的 importlib._bootstrap* 真实模块字典
+# （不再依赖可伪造的 __name__ 字符串）。
+_trusted_importlib_ids = frozenset(
+    id(_m.__dict__)
+    for _k in (
+        "_frozen_importlib",
+        "_frozen_importlib_external",
+        "importlib._bootstrap",
+        "importlib._bootstrap_external",
+    )
+    for _m in (_REAL_SYS.modules.get(_k),)
+    if _m is not None
+)
 _safe_machinery_checker_globals = {
     "__builtins__": {},
-    "dict": dict,
-    "str": str,
+    "id": id,
     "_getframe": _REAL_GETFRAME,
+    "_trusted_importlib_ids": _trusted_importlib_ids,
 }
-exec(
+_orig_exec(
     "def _machinery_ok():\n"
     "    try:\n"
     "        f = _getframe(2)\n"
     "    except ValueError:\n"
     "        return False\n"
-    "    g = f.f_globals\n"
-    "    return isinstance(g, dict) and str(g.get('__name__', '')).startswith('importlib.')\n",
+    "    return id(f.f_globals) in _trusted_importlib_ids\n",
     _safe_machinery_checker_globals,
 )
 _machinery_ok = _safe_machinery_checker_globals["_machinery_ok"]
@@ -718,15 +1008,22 @@ _safe_modules_dict_globals = {
     "dict": dict,
     "str": str,
     "_restricted": _restricted,
+    "_user_extra_restricted": _USER_EXTRA_RESTRICTED,
+    "_user_extra_dotted": _USER_EXTRA_DOTTED,
     "_deny": _make_opaque_callable(_deny_module_access),
     "_machinery_ok": _machinery_ok,
 }
-exec(
+_orig_exec(
     """
 def _is_restricted_name(name):
     parts = [p for p in str(name).split(".") if p]
+    if not parts:
+        return False
+    if parts[0] in _user_extra_restricted:
+        return True
     for i in range(1, len(parts) + 1):
-        if ".".join(parts[:i]) in _restricted:
+        prefix = ".".join(parts[:i])
+        if prefix in _restricted or prefix in _user_extra_dotted:
             return True
     return False
 
@@ -736,7 +1033,7 @@ class _SafeModulesDict(dict):
 
     @staticmethod
     def _blocked(key):
-        return key == "__main__" or _is_restricted_name(key)
+        return key == "__main__" or key == "builtins" or _is_restricted_name(key)
 
     def __getitem__(self, key):
         if self._blocked(key) and not _machinery_ok():
@@ -765,6 +1062,7 @@ sys.modules = _safe_modules
 del _dangerous_loaded_modules
 del _SafeModulesDict
 del _safe_modules
+del _trusted_importlib_ids
 
 # ── Preloaded modules security encapsulation ───────────────────────
 # 预加载模块在安全限制激活前加载，可能包含危险的入口点。
@@ -1378,7 +1676,7 @@ _SANDBOX_RUNTIME["exec_namespace"] = _exec_namespace
 # 其 __spec__/__loader__ 等元属性仍可被用来绕过模块限制；代理只暴露
 # 路径工具与少量安全属性，属性访问一律走白名单。
 def _build_os_namespace_proxy():
-    _os_mod = sys.modules.get("os")
+    _os_mod = _REAL_SYS.modules.get("os") or _os
     if _os_mod is None:
         return None
     _os_path_values = {}
@@ -1430,8 +1728,40 @@ def _guarded_current_frames():
     raise PermissionError("sys._current_frames() is not allowed in the sandbox.")
 
 
+def _guarded_current_exceptions():
+    # Python 3.12+：异常对象携带 __traceback__.tb_frame，同样禁止返回。
+    raise PermissionError("sys._current_exceptions() is not allowed in the sandbox.")
+
+
 def _blocked_sys_trace(*args, **kwargs):
     raise PermissionError("sys.settrace()/setprofile() is not allowed in the sandbox.")
+
+
+def _is_shim_module_blocked(key):
+    if not isinstance(key, str):
+        return True
+    return key == "__main__" or key == "builtins" or _is_restricted(key) or _is_user_extra_restricted(key)
+
+
+def _wrap_stdio_proxy(stream_obj):
+    if stream_obj is None:
+        return None
+    _s_vals = {}
+    for _mname in ("write", "writelines", "flush", "isatty"):
+        _fn = getattr(stream_obj, _mname, None)
+        if callable(_fn):
+            _s_vals[_mname] = _make_opaque_callable(_fn)
+    for _aname in ("encoding", "errors"):
+        if hasattr(stream_obj, _aname):
+            _s_vals[_aname] = getattr(stream_obj, _aname)
+    return _make_value_proxy(_s_vals)
+
+
+_SYS_MODULES_PROXY = _make_mapping_proxy(
+    _REAL_SYS.modules,
+    _is_shim_module_blocked,
+    overrides={"importlib": _build_safe_importlib_proxy()},
+)
 
 
 def _build_sys_shim():
@@ -1457,27 +1787,25 @@ def _build_sys_shim():
         "int_info": sys.int_info,
         "flags": sys.flags,
         "implementation": sys.implementation,
-        "is_finalizing": sys.is_finalizing(),
         "warnoptions": tuple(sys.warnoptions),
         "tracebacklimit": getattr(sys, "tracebacklimit", None),
-        "excepthook": sys.excepthook,
-        "unraisablehook": getattr(sys, "unraisablehook", None),
-        "displayhook": sys.displayhook,
-        "breakpointhook": getattr(sys, "breakpointhook", None),
         "stdlib_module_names": frozenset(getattr(sys, "stdlib_module_names", ())),
         "platlibdir": getattr(sys, "platlibdir", ""),
         "thread_info": getattr(sys, "thread_info", None),
         "_xoptions": dict(getattr(sys, "_xoptions", {})),
-        "modules": sys.modules,
-        "path": sys.path,
-        "path_hooks": sys.path_hooks,
-        "path_importer_cache": sys.path_importer_cache,
-        "meta_path": sys.meta_path,
-        "stdin": sys.stdin,
-        "stdout": sys.stdout,
-        "stderr": sys.stderr,
+        # path 为不可变 tuple 副本，modules 为 C 级只读非 dict 代理（无条件拦截），
+        # 不暴露 path_hooks / meta_path / path_importer_cache / stdin 等可变或敏感状态。
+        "path": tuple(sys.path),
+        "modules": _SYS_MODULES_PROXY,
+        "stdout": _wrap_stdio_proxy(sys.stdout),
+        "stderr": _wrap_stdio_proxy(sys.stderr),
     }
     for _fn_name, _fn in (
+        ("is_finalizing", sys.is_finalizing),
+        ("excepthook", sys.excepthook),
+        ("unraisablehook", getattr(sys, "unraisablehook", None)),
+        ("displayhook", sys.displayhook),
+        ("breakpointhook", _blocked_builtin),
         ("audit", sys.audit),
         ("intern", sys.intern),
         ("getfilesystemencoding", sys.getfilesystemencoding),
@@ -1488,13 +1816,15 @@ def _build_sys_shim():
         ("getrefcount", sys.getrefcount),
         ("getsizeof", sys.getsizeof),
         ("exc_info", sys.exc_info),
-        ("exception", sys.exception),
+        ("exception", getattr(sys, "exception", None)),
         ("exit", sys.exit),
-        ("is_finalizing_fn", None),
         ("_getframe", _guarded_getframe),
         ("_current_frames", _guarded_current_frames),
+        ("_current_exceptions", _guarded_current_exceptions),
         ("settrace", _blocked_sys_trace),
         ("setprofile", _blocked_sys_trace),
+        ("call_tracing", _blocked_sys_trace),
+        ("addaudithook", _blocked_sys_trace),
     ):
         if _fn is not None:
             _values[_fn_name] = _make_opaque_callable(_fn)
@@ -1511,8 +1841,12 @@ _DICT_BLOCK_TOPS = frozenset({
     "signal", "pty", "pexpect", "paramiko", "webbrowser", "telnetlib", "poplib",
     "imaplib", "nntplib", "ftplib", "smtplib", "http", "xmlrpc", "pickle",
     "shelve", "marshal", "gc", "dis", "urllib",
+    "_frozen_importlib", "_frozen_importlib_external", "_imp", "zipimport",
 })
-_DICT_BLOCK_FULL = frozenset({"urllib.request", "importlib.util"})
+_DICT_BLOCK_FULL = frozenset({
+    "urllib.request", "importlib.util",
+    "importlib._bootstrap", "importlib._bootstrap_external", "importlib.machinery",
+})
 
 
 def _sanitize_module_dict(_mod):
@@ -1543,21 +1877,63 @@ def _sanitize_all_module_dicts():
         # 所有新模块的创建都会抛 TypeError（受信任库经 importlib.import_module
         # 加载子模块的路径随即全断）。冻结导入器在 sys.modules 中的键名是
         # _frozen_importlib / _frozen_importlib_external（importlib._bootstrap
-        # 仅是别名）。用户无法触达这些模块对象：sys.modules 的受限条目读取
-        # 已被 _SafeModulesDict 阻断。
-        if _mod_name in ("_frozen_importlib", "_frozen_importlib_external") or (
+        # 仅是别名）；它们的字典已在引导期记入可信身份集合，且条目已被
+        # _SafeModulesDict / shim modules 代理无条件拦截，用户不可触达。
+        if _mod_name in ("_frozen_importlib", "_frozen_importlib_external", "zipimport") or (
             _mod_name.startswith("importlib._bootstrap")
         ):
             continue
         _sanitize_module_dict(_mod_obj)
 
 
-# 真实 sys 的帧回溯入口同样换成守卫版本（深度防御：即便用户经由未清理的
+# 真实 sys 的帧回溯 / 观测入口同样换成守卫版本（深度防御：即便用户经由未清理的
 # 引用拿到真实 sys，也无法沿帧链走到 worker / 代理工厂帧）。
 sys._getframe = _make_opaque_callable(_guarded_getframe)
+sys._current_frames = _make_opaque_callable(_guarded_current_frames)
+if hasattr(sys, "_current_exceptions"):
+    sys._current_exceptions = _make_opaque_callable(_guarded_current_exceptions)
 sys.settrace = _make_opaque_callable(_blocked_sys_trace)
 sys.setprofile = _make_opaque_callable(_blocked_sys_trace)
+if hasattr(sys, "call_tracing"):
+    sys.call_tracing = _make_opaque_callable(_blocked_sys_trace)
+if hasattr(sys, "addaudithook"):
+    sys.addaudithook = _make_opaque_callable(_blocked_sys_trace)
+if hasattr(sys, "monitoring"):
+    sys.monitoring = _BLOCKING_MODULE_SHIM
 _sanitize_all_module_dicts()
+
+
+# 真实 builtins 上的 eval/exec/compile/breakpoint/input 也加上调用帧守卫，
+# 防止用户经真实模块 __dict__['__builtins__'] 绕过 _safe_builtins 限制。
+def _guarded_eval(source, globals=None, locals=None, /):
+    if not _is_trusted_caller_frame():
+        raise PermissionError("eval() is not allowed in sandbox.")
+    if locals is None:
+        return _orig_eval(source, globals)
+    return _orig_eval(source, globals, locals)
+
+
+def _guarded_exec(source, globals=None, locals=None, /, *, closure=None):
+    if not _is_trusted_caller_frame():
+        raise PermissionError("exec() is not allowed in sandbox.")
+    if closure is not None:
+        return _orig_exec(source, globals, locals, closure=closure)
+    if locals is None:
+        return _orig_exec(source, globals)
+    return _orig_exec(source, globals, locals)
+
+
+def _guarded_compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1, **kwargs):
+    if not _is_trusted_caller_frame():
+        raise PermissionError("compile() is not allowed in sandbox.")
+    return _orig_compile(source, filename, mode, flags, dont_inherit, optimize, **kwargs)
+
+
+builtins.eval = _make_opaque_callable(_guarded_eval)
+builtins.exec = _make_opaque_callable(_guarded_exec)
+builtins.compile = _make_opaque_callable(_guarded_compile)
+builtins.breakpoint = _make_opaque_callable(_blocked_builtin)
+builtins.input = _make_opaque_callable(_blocked_builtin)
 
 
 def _build_safe_module_proxy(_mod_obj, _mod_name):
@@ -1648,9 +2024,9 @@ for _inject_alias, _inject_mod_name in {
             if _os_ns_proxy is not None:
                 _exec_namespace[_inject_alias] = _os_ns_proxy
             continue
-        if _inject_mod_name in sys.modules:
+        if _inject_mod_name in _REAL_SYS.modules:
             _exec_namespace[_inject_alias] = _build_safe_module_proxy(
-                sys.modules[_inject_mod_name], _inject_mod_name
+                _REAL_SYS.modules[_inject_mod_name], _inject_mod_name
             )
     except Exception:
         pass
@@ -1674,7 +2050,7 @@ _gc_mod.freeze()
 # 关键安全点：用户代码无法访问沙箱内部变量如 _orig_open, _restricted 等
 _status = 0
 try:
-    exec(compile(_user_code_content, "<sandbox>", "exec"), _exec_namespace)
+    _orig_exec(_orig_compile(_user_code_content, "<sandbox>", "exec"), _exec_namespace)
 except SystemExit as _exit_exc:
     _status = _exit_exc.code if isinstance(_exit_exc.code, int) else 1
 except BaseException:
