@@ -162,9 +162,7 @@ import sys, os, io, json, builtins, traceback, tempfile
 import importlib, importlib.util, hashlib, hmac
 
 _cfg = json.loads(os.environ["_SANDBOX_CFG"])
-# 子进程短命：引导期即关闭 GC，用户代码产生的循环垃圾留到进程退出时回收。
-# （引导期 C 级代理工厂 / 模块字典清洗存在概率性堆损坏，GC 遍历命中即
-# SIGSEGV，见下方 freeze 注释；disable 先拦掉阈值触发的自动回收。）
+# 子进程短命：引导期即关闭自动 GC，循环垃圾随进程退出由操作系统回收。
 import gc as _gc_mod
 _gc_mod.disable()
 _working_dir = os.path.abspath(_cfg["working_dir"])
@@ -354,6 +352,11 @@ for _boot_mod in list(_REAL_SYS.modules.values()):
         if isinstance(_boot_dict, dict):
             _BOOTSTRAP_TRUSTED_DICT_IDS.add(id(_boot_dict))
 del _boot_mod, _boot_dict
+# 守卫/转发帧只按不可伪造身份放行：code 对象 id + 代理层 globals 字典 id。
+# 禁止按 co_name 字符串跳过——用户可将自己的回调命名为 _dispatch/_proxy_call
+# 并借受信任库回调绕过栈帧鉴权（PR #510 检视意见）。
+_INTERNAL_GUARD_CODE_IDS = set()
+_PROXY_DISPATCH_DICT_IDS = set()
 
 
 def _absolute_module_name(name, package=None, level=0):
@@ -467,6 +470,7 @@ def _init_c_proxy_factory():
             _Py_IncRef(pair)
             return id(pair)
 
+        _INTERNAL_GUARD_CODE_IDS.add(id(_dispatch.__code__))
         cb = _cb_type(_dispatch)
         mdef = _PyMethodDef(
             name, _cast(cb, _c_void_p).value, _METH_VARARGS | _METH_KEYWORDS, None
@@ -533,6 +537,10 @@ def _init_c_proxy_factory():
         g_attr = {"__builtins__": {}, "_cf": cf_attr, "_cls": cls_holder}
         _orig_exec(_CALL_SRC, g_call)
         _orig_exec(_GETATTR_SRC, g_attr)
+        _INTERNAL_GUARD_CODE_IDS.add(id(g_call["_proxy_call"].__code__))
+        _INTERNAL_GUARD_CODE_IDS.add(id(g_attr["_proxy_getattr"].__code__))
+        _PROXY_DISPATCH_DICT_IDS.add(id(g_call))
+        _PROXY_DISPATCH_DICT_IDS.add(id(g_attr))
         cls = _ProxyMeta(
             cls_name,
             (),
@@ -671,6 +679,16 @@ def _init_c_proxy_factory():
             "    raise val\n",
             g_iter,
         )
+        for _g_dict, _fn_name in (
+            (g_call, "_proxy_call"),
+            (g_attr, "_proxy_getattr"),
+            (g_getitem, "_proxy_getitem"),
+            (g_contains, "_proxy_contains"),
+            (g_len, "_proxy_len"),
+            (g_iter, "_proxy_iter"),
+        ):
+            _INTERNAL_GUARD_CODE_IDS.add(id(_g_dict[_fn_name].__code__))
+            _PROXY_DISPATCH_DICT_IDS.add(id(_g_dict))
         cls = _ProxyMeta(
             "_ReadOnlyModulesProxy",
             (),
@@ -709,7 +727,7 @@ def _deny_restricted_module(name):
 # 是导入机制 C 级实现层。预加载的第三方库内部仍会自由使用 os/sys/io，
 # 因此该限制只对用户代码生效——判定依据是真实调用帧 f_globals 的对象
 # 身份（引导期捕获的模块字典集合 / 注册表 + 可信来源目录），而非任何
-# 可被用户伪造的 globals 参数（详见 _is_trusted_caller_frame）。
+# 可被用户伪造的 globals 参数（详见 _trusted_caller_frame）。
 _USER_EXTRA_RESTRICTED = frozenset({
     "os", "sys", "io", "_io", "__main__",
     "_frozen_importlib", "_frozen_importlib_external", "_imp", "zipimport",
@@ -766,26 +784,32 @@ def _is_trusted_caller_globals(g):
     return False
 
 
-def _is_trusted_caller_frame():
-    """基于真实调用栈帧身份判断调用方是否为受信任系统/库代码（忽略可伪造参数）。"""
+def _trusted_caller_frame():
+    """返回经真实调用栈验证的系统或库调用帧，拒绝时返回 None。
+
+    帧跳过只认不可伪造的身份标识——守卫函数 code 对象 id 与代理转发层
+    globals 字典 id（见 _INTERNAL_GUARD_CODE_IDS / _PROXY_DISPATCH_DICT_IDS），
+    绝不按 co_name 字符串匹配：用户可把自己的回调命名为 _dispatch/_proxy_call
+    等（如 FuncFormatter(_dispatch)），受信任库回调该函数时若按名字跳过，
+    攻击者帧会被误当内部帧放行（PR #510 检视意见修复）。
+    沙箱用户帧（co_filename == "<sandbox>"）在跳过之前优先判定；
+    任何未识别帧一律按不可信处理（fail-closed）。
+    """
     try:
         _f = _REAL_GETFRAME(1)
     except ValueError:
-        return False
+        return None
     while _f is not None:
-        _cname = _f.f_code.co_name
-        # 跳过本模块内部守卫函数与 C 级转发壳，定位真实调用帧
-        if _cname in (
-            "_is_trusted_caller_frame", "_check_user_import", "_safe_import",
-            "_guarded_eval", "_guarded_exec", "_guarded_compile",
-            "_dispatch", "_proxy_call",
+        if _f.f_code.co_filename == "<sandbox>":
+            return None
+        if (
+            id(_f.f_code) in _INTERNAL_GUARD_CODE_IDS
+            or id(_f.f_globals) in _PROXY_DISPATCH_DICT_IDS
         ):
             _f = _f.f_back
             continue
-        if _f.f_code.co_filename == "<sandbox>":
-            return False
-        return _is_trusted_caller_globals(_f.f_globals)
-    return False
+        return _f if _is_trusted_caller_globals(_f.f_globals) else None
+    return None
 
 
 def _check_user_import(absolute_name, fromlist=None, enforce=False):
@@ -797,7 +821,7 @@ def _check_user_import(absolute_name, fromlist=None, enforce=False):
     放行，用户帧（含经真实模块 __builtins__ 转发来的伪造 globals 调用）
     一律施加额外禁入名单。
     """
-    if enforce or not _is_trusted_caller_frame():
+    if enforce or _trusted_caller_frame() is None:
         if _is_user_extra_restricted(absolute_name):
             _deny_restricted_module(absolute_name)
         for _item in fromlist or ():
@@ -1881,7 +1905,7 @@ def _sanitize_all_module_dicts():
     for _mod_name, _mod_obj in list(sys.modules.items()):
         if _mod_obj is None:
             continue
-        # __main__ 是 worker 引导脚本自身：其代码（结果收集 / sys.exit 等）
+        # __main__ 是 worker 引导脚本自身：其代码（结果收集 / 进程退出等）
         # 依赖真实 sys，清洗会把引导逻辑自身打断，必须原样保留。
         if _mod_name == "__main__":
             continue
@@ -1919,25 +1943,33 @@ _sanitize_all_module_dicts()
 # 真实 builtins 上的 eval/exec/compile/breakpoint/input 也加上调用帧守卫，
 # 防止用户经真实模块 __dict__['__builtins__'] 绕过 _safe_builtins 限制。
 def _guarded_eval(source, globals=None, locals=None, /):
-    if not _is_trusted_caller_frame():
+    caller = _trusted_caller_frame()
+    if caller is None:
         raise PermissionError("eval() is not allowed in sandbox.")
-    if locals is None:
-        return _orig_eval(source, globals)
+    if globals is None:
+        globals = caller.f_globals
+        if locals is None:
+            locals = caller.f_locals
+    del caller
     return _orig_eval(source, globals, locals)
 
 
 def _guarded_exec(source, globals=None, locals=None, /, *, closure=None):
-    if not _is_trusted_caller_frame():
+    caller = _trusted_caller_frame()
+    if caller is None:
         raise PermissionError("exec() is not allowed in sandbox.")
+    if globals is None:
+        globals = caller.f_globals
+        if locals is None:
+            locals = caller.f_locals
+    del caller
     if closure is not None:
         return _orig_exec(source, globals, locals, closure=closure)
-    if locals is None:
-        return _orig_exec(source, globals)
     return _orig_exec(source, globals, locals)
 
 
 def _guarded_compile(source, filename, mode, flags=0, dont_inherit=False, optimize=-1, **kwargs):
-    if not _is_trusted_caller_frame():
+    if _trusted_caller_frame() is None:
         raise PermissionError("compile() is not allowed in sandbox.")
     return _orig_compile(source, filename, mode, flags, dont_inherit, optimize, **kwargs)
 
@@ -1947,6 +1979,16 @@ builtins.exec = _make_opaque_callable(_guarded_exec)
 builtins.compile = _make_opaque_callable(_guarded_compile)
 builtins.breakpoint = _make_opaque_callable(_blocked_builtin)
 builtins.input = _make_opaque_callable(_blocked_builtin)
+
+# 模块级守卫函数同样只按 code 对象 id 注册跳过（不按 co_name）。
+# 调用链：用户帧 -> _proxy_call -> _dispatch -> _safe_import -> _check_user_import
+# -> _trusted_caller_frame；_dispatch 与 _proxy_* 帧已在代理工厂内注册。
+for _guard_fn in (
+    _trusted_caller_frame, _check_user_import, _safe_import,
+    _guarded_eval, _guarded_exec, _guarded_compile,
+):
+    _INTERNAL_GUARD_CODE_IDS.add(id(_guard_fn.__code__))
+del _guard_fn
 
 
 def _build_safe_module_proxy(_mod_obj, _mod_name):
@@ -2052,11 +2094,7 @@ for _var_name, _var_value in _variables.items():
 with _orig_open(_code_path, "r", encoding="utf-8") as _code_file:
     _user_code_content = _code_file.read()
 
-# 引导期创建的全部对象（C 级代理工厂、shim、清洗后的模块字典等）移入 GC
-# 永久代：这些对象存在概率性堆损坏，任何 GC 遍历命中都可能 SIGSEGV。
-# disable 只拦阈值触发的自动回收，解释器退出时的强制回收仍会遍历全堆，
-# 因此必须 freeze——此后任何 GC（含退出强制回收）都不再遍历永久代对象；
-# 用户代码产生的循环垃圾对象干净，退出回收可正常处理。
+# 将引导期对象移入永久代，以免运行期间的显式 GC 遍历它们。
 _gc_mod.freeze()
 
 # 执行用户代码（使用隔离命名空间，不是 globals()）
@@ -2112,7 +2150,14 @@ if _plt is not None:
         )
         if _status == 0:
             _status = 3
-sys.exit(_status)
+# 图表文件已关闭，签名和错误信息仍可能在管道缓冲区中。先刷新管道，
+# 再结束一次性 worker，避免解释器关停时 GC 遍历被沙箱改写的运行时。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.flush()
+    except (OSError, ValueError):
+        _status = _status or 1
+os._exit(_status)
 '''
 
 
@@ -2377,6 +2422,8 @@ class AsyncCodeExecutor:
             # 渲染阶段失败必须算执行失败：不能返回 error=False + chart_base64=None，
             # 否则上层只会以为"没有图"，拿不到字体/渲染这类真实原因。
             render_failed = "__CHART_RENDER_ERROR__" in stderr
+            if proc.returncode != 0 and not sanitized_stderr.strip():
+                sanitized_stderr = f"Sandbox worker exited with code {proc.returncode}.\n"
 
             return {
                 "stdout": sanitized_stdout if sanitized_stdout.strip() else "Run completed with no output.",

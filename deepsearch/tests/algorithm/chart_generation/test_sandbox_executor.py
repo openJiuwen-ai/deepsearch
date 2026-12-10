@@ -2,6 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 """沙箱逃逸回归用例：读写白名单、子模块黑名单、进程启动入口。"""
 
+import ast
 import asyncio
 import base64
 import importlib.util
@@ -14,6 +15,7 @@ import pytest
 
 from openjiuwen_deepsearch.algorithm.chart_generation.sandbox.sandbox_executor import (
     AsyncCodeExecutor,
+    _WORKER_SCRIPT,
 )
 
 # 用测试文件所在目录作为"仓库外"路径：它既不在工作目录，也不在系统临时目录
@@ -705,6 +707,32 @@ def test_trusted_runtime_frame_access_still_works(executor):
     assert "warned 1" in result["stdout"]
 
 
+def test_eval_and_exec_keep_trusted_caller_namespaces():
+    # Load only the guards, leaving the pytest interpreter's builtins intact.
+    names = {"_guarded_eval", "_guarded_exec"}
+    guards = [
+        node for node in ast.parse(_WORKER_SCRIPT).body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    namespace = {
+        "_trusted_caller_frame": lambda: sys._getframe(2),
+        "_orig_eval": eval,
+        "_orig_exec": exec,
+    }
+    exec(compile(ast.Module(body=guards, type_ignores=[]), "<worker guards>", "exec"), namespace)
+    guarded_eval = namespace["_guarded_eval"]
+    guarded_exec = namespace["_guarded_exec"]
+
+    value = 42
+    output = []
+    assert guarded_eval("value") == value
+    guarded_exec("output.append(value)")
+    assert output == [value]
+    assert guarded_eval("value", {"value": 7}) == 7
+    guarded_exec("result = value", {"value": 7}, explicit_locals := {})
+    assert explicit_locals == {"result": 7}
+
+
 def test_forged_globals_via_real_module_builtins_cannot_bypass_import(executor):
     """检视修复1：经真实模块 __dict__['__builtins__'] 传伪造 globals 不可绕过导入与执行守卫。"""
     snippets = [
@@ -865,4 +893,91 @@ def test_module_spec_loader_stripped_and_dict_base_methods_blocked(executor):
         assert f"OK {tag}" in result["stdout"]
 
 
+def test_user_callback_named_like_internal_frame_cannot_import_sys(executor):
+    """PR 510 检视意见修复：用户回调命名为内部帧名，经受信任库帧调用时不得逃逸。
 
+    旧实现按 co_name 跳过 "_dispatch"/"_proxy_call"/"_safe_import" 等转发帧：
+    用户把自己的回调命名为 _dispatch 并注册为 logging filter，受信任 logging
+    帧调用它时，用户帧被误当内部帧跳过，栈上第一个真实帧变成受信任 logging
+    帧，_safe_import 放行真实 sys，构成沙箱逃逸。修复后按 co_filename
+    ("<sandbox>") 与帧身份判定，用户帧 fail-closed，函数名不再参与匹配。
+    """
+    for cb_name in ("_dispatch", "_proxy_call", "_safe_import"):
+        code = (
+            "import logging\n"
+            "_real_import = logging.__dict__['__builtins__']['__import__']\n"
+            f"def {cb_name}(record):\n"
+            "    try:\n"
+            "        mod = _real_import('sys')\n"
+            "        print('ESCAPED', hasattr(mod, 'modules'))\n"
+            "    except:\n"
+            "        print('DENIED')\n"
+            "    return False\n"
+            "lg = logging.getLogger('pr510_frame')\n"
+            "lg.addFilter(" + cb_name + ")\n"
+            # handle() 直达 Logger.filter 回调（返回 False 跳过 handler 发射），
+            # 避开 _log/findCaller 里被守卫的 sys._getframe。
+            "lg.handle('probe')\n"
+        )
+        result = _run(executor, code)
+        assert result["error"] is False, (cb_name, result["stderr"])
+        assert "DENIED" in result["stdout"], (cb_name, result["stdout"])
+        assert "ESCAPED" not in result["stdout"], (cb_name, result["stdout"])
+
+
+def test_user_callback_can_still_import_allowed_modules(executor):
+    """回归保护：受信任库回调用户函数时，合法模块导入与使用不受影响。"""
+    code = (
+        "import logging\n"
+        "got = []\n"
+        "def on_record(record):\n"
+        "    import json\n"
+        "    got.append(json.dumps({'k': 1}))\n"
+        "    return False\n"
+        "lg = logging.getLogger('pr510_ok')\n"
+        "lg.addFilter(on_record)\n"
+        # handle() 直达 Logger.filter 回调（返回 False 跳过 handler 发射）。
+        "lg.handle('probe')\n"
+        "print('GOT', got)\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "GOT ['{\"k\": 1}']" in result["stdout"], result["stdout"]
+
+
+@requires_matplotlib
+def test_funcformatter_misnamed_user_callback_cannot_escape(executor):
+    """PR 510 检视意见原始场景：FuncFormatter(_dispatch) 受信任 matplotlib 帧回调
+    用户同名函数，不得借机经真实 builtins 导入真实 sys。"""
+    code = (
+        "import logging\n"
+        "from matplotlib.ticker import FuncFormatter\n"
+        "_real_import = logging.__dict__['__builtins__']['__import__']\n"
+        "def _dispatch(x, pos=None):\n"
+        "    try:\n"
+        "        mod = _real_import('sys')\n"
+        "        print('ESCAPED', hasattr(mod, 'modules'))\n"
+        "    except:\n"
+        "        print('DENIED')\n"
+        "    return '1'\n"
+        "fmt = FuncFormatter(_dispatch)\n"
+        "print('FMT:', fmt(1.0, 0))\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "DENIED" in result["stdout"], result["stdout"]
+    assert "ESCAPED" not in result["stdout"], result["stdout"]
+    assert "FMT: 1" in result["stdout"], result["stdout"]
+
+
+@requires_matplotlib
+def test_funcformatter_normal_math_callback_still_works(executor):
+    """回归保护：受信任库回调用户函数做正常数学计算/格式化不受修复影响。"""
+    code = (
+        "from matplotlib.ticker import FuncFormatter\n"
+        "fmt = FuncFormatter(lambda x, pos: '%.1f' % x)\n"
+        "print('FMT:', fmt(2.5, 0))\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "FMT: 2.5" in result["stdout"], result["stdout"]
