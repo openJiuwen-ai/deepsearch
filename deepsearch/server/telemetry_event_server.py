@@ -309,9 +309,34 @@ def _web_search_config_for_agent(web_search_in: WebSearchEngineFieldsIn) -> dict
     return WebSearchEngineConfig.model_validate(combined).model_dump()
 
 
+def _validate_external_http_url(url: str, field_name: str) -> None:
+    """Reject non-HTTP(S) schemes and loopback/private/link-local hosts to prevent SSRF."""
+    if not url:
+        return
+    import ipaddress
+    from urllib.parse import urlparse
+
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"{field_name} must use http or https scheme")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError(f"{field_name} must include a valid hostname")
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+        raise ValueError(f"{field_name} cannot target loopback or local host '{host}'")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return
+    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+        raise ValueError(f"{field_name} cannot target non-public IP address '{host}'")
+
+
 def _web_fetch_provider_config_for_agent(fetch_in: WebFetchProviderFieldsIn) -> dict[str, Any]:
     """Merge request fetch-provider fields with defaults and return a validated dict."""
     from_request = fetch_in.model_dump()
+    if from_request.get("base_url"):
+        _validate_external_http_url(str(from_request["base_url"]), "web_fetch_provider_config.base_url")
     combined: dict[str, Any] = {
         **_AC_CONFIG.web_fetch_provider_config.model_dump(),
         **from_request,
