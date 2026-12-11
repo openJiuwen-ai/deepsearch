@@ -70,6 +70,7 @@ openJiuwen-DeepSearch 当前支持以下内置联网增强引擎，均通过 `we
 
 - `google`：Google/Serper 搜索适配。
 - `serper`：研究态复用 Google/Serper Wrapper 的别名。
+- `serpbase`：SerpBase Google 搜索适配，默认请求 `https://api.serpbase.dev/google/search`。
 - `tavily`：Tavily 搜索。
 - `xunfei`：讯飞搜索。
 - `petal`：小艺 AI 问答联网增强。
@@ -85,7 +86,7 @@ openJiuwen-DeepSearch 当前支持以下内置联网增强引擎，均通过 `we
 - `bocha`、`perplexity` 使用 harness `web_tools` 适配层；默认不抓取网页正文，直接使用搜索 API 返回的摘要答案作为 content。如需抓取网页正文，可通过 `extension.fetch_webpage=True` 开启。支持通过 `extension.timeout_seconds` 控制调用超时。仅当底层 provider 支持 URL 覆盖时，`search_url` 才会生效。国内网络环境如无法访问 Perplexity 默认服务，需要配置可访问的代理或转发地址，并通过 `search_url` 显式覆盖。
 - `serper` 在研究态 `web_search_tool` 中映射到 Google/Serper Wrapper，便于与服务端配置名称保持一致。
 - `agc_ainetworking` 使用 AGC AI Networking 的 `webSearch` 接口；其参数和站点约束见[AGC AI Networking 联网搜索](../../../feature/framework/agc_ainetworking_search.md)。
-- `tavily`、`google/serper`、`xunfei`、`petal` 保持原有接入方式，其中公共引擎允许 `search_url=""`，此时使用内置默认地址或 provider 默认行为。
+- `tavily`、`google/serper`、`serpbase`、`xunfei`、`petal` 保持原有接入方式，其中公共引擎允许 `search_url=""`，此时使用内置默认地址或 provider 默认行为。
 
 搜索结果进入 Collector 链路前，系统还会执行统一的内容裁剪与归一化：
 
