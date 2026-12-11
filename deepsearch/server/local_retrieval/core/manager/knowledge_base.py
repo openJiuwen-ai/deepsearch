@@ -134,9 +134,12 @@ class OBSDocumentManager:
     @classmethod
     def local_path(cls, space_id: str, kb_id: str, file_name: str) -> Path:
         """生成本地文件存储路径。"""
-        storage_path = cls.backend_dir / "data" / "knowledge_base" / space_id / kb_id
-        storage_path.mkdir(parents=True, exist_ok=True)
-        return storage_path / file_name
+        file_name = _validate_upload_document_id(file_name)
+        storage_path = _get_storage_path(space_id, kb_id)
+        file_path = storage_path / file_name
+        # 拼上文件名后再确认一次，覆盖符号链接和盘符相对路径
+        file_path.resolve().relative_to(storage_path)
+        return file_path
 
     async def delete_document(self, object_name: str):
         """删除对象存储中的文档对象。"""
@@ -757,7 +760,8 @@ async def knowledge_base_delete(req: KnowledgeBaseGet) -> ResponseModel:
     except Exception as e:
         # 知识库记录已删除，但本地文件删除失败，记录错误但返回成功
         logger.error(
-            f"[KB_DELETE] Failed to delete local knowledge base directory - Path: {kb_storage_path}, Error: {str(e)}",
+            f"[KB_DELETE] Failed to delete local knowledge base directory - "
+            f"Path: {kb_storage_path}, Error: {str(e)}",
             exc_info=True,
         )
 
@@ -918,6 +922,8 @@ def _validate_upload_document_id(doc_id: str) -> str:
         or "\\" in doc_id
         or "\x00" in doc_id
         or Path(doc_id).is_absolute()
+        # Windows 会忽略文件名结尾的空格和点，"doc." / "doc " 会与 "doc" 落到同一文件
+        or doc_id.rstrip(" .") != doc_id
     )
     if is_invalid_document_id:
         raise ValueError("Invalid document identifier")
@@ -1930,6 +1936,20 @@ async def document_upload(
     logger.info(
         f"[DOC_UPLOAD] Uploading documents - KB ID: {kb_id}, Files: {len(files)}"
     )
+
+    # 上传接口的 space_id / kb_id 来自表单字段并会拼入本地存储路径，先校验
+    try:
+        _validate_storage_identifier(space_id, "space_id")
+        _validate_storage_identifier(kb_id, "kb_id")
+    except ValueError as e:
+        logger.warning(
+            f"[DOC_UPLOAD] Rejected unsafe space_id/kb_id - Space ID: {space_id!r}, "
+            f"KB ID: {kb_id!r}, Error: {str(e)}"
+        )
+        return ResponseModel(
+            code=status.HTTP_400_BAD_REQUEST,
+            message=f"Invalid space_id or kb_id: {str(e)}",
+        )
 
     # 1. 验证知识库是否存在
     kb_get = KnowledgeBaseGet(space_id=space_id, kb_id=kb_id)
