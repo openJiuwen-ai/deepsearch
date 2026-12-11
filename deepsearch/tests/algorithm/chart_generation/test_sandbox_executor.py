@@ -2,6 +2,7 @@
 # Copyright (c) Huawei Technologies Co., Ltd. 2025. All rights reserved.
 """沙箱逃逸回归用例：读写白名单、子模块黑名单、进程启动入口。"""
 
+import ast
 import asyncio
 import base64
 import importlib.util
@@ -14,6 +15,7 @@ import pytest
 
 from openjiuwen_deepsearch.algorithm.chart_generation.sandbox.sandbox_executor import (
     AsyncCodeExecutor,
+    _WORKER_SCRIPT,
 )
 
 # 用测试文件所在目录作为"仓库外"路径：它既不在工作目录，也不在系统临时目录
@@ -705,3 +707,277 @@ def test_trusted_runtime_frame_access_still_works(executor):
     assert "warned 1" in result["stdout"]
 
 
+def test_eval_and_exec_keep_trusted_caller_namespaces():
+    # Load only the guards, leaving the pytest interpreter's builtins intact.
+    names = {"_guarded_eval", "_guarded_exec"}
+    guards = [
+        node for node in ast.parse(_WORKER_SCRIPT).body
+        if isinstance(node, ast.FunctionDef) and node.name in names
+    ]
+    namespace = {
+        "_trusted_caller_frame": lambda: sys._getframe(2),
+        "_orig_eval": eval,
+        "_orig_exec": exec,
+    }
+    exec(compile(ast.Module(body=guards, type_ignores=[]), "<worker guards>", "exec"), namespace)
+    guarded_eval = namespace["_guarded_eval"]
+    guarded_exec = namespace["_guarded_exec"]
+
+    value = 42
+    output = []
+    assert guarded_eval("value") == value
+    guarded_exec("output.append(value)")
+    assert output == [value]
+    assert guarded_eval("value", {"value": 7}) == 7
+    guarded_exec("result = value", {"value": 7}, explicit_locals := {})
+    assert explicit_locals == {"result": 7}
+
+
+def test_forged_globals_via_real_module_builtins_cannot_bypass_import(executor):
+    """检视修复1：经真实模块 __dict__['__builtins__'] 传伪造 globals 不可绕过导入与执行守卫。"""
+    snippets = [
+        "import logging\nb = logging.__dict__['__builtins__']\nb['__import__']('sys', {'__name__': 'x'})\nprint('ESCAPED')\n",
+        "import logging\nb = logging.__dict__['__builtins__']\nb['__import__']('os', {'__name__': 'logging'})\nprint('ESCAPED')\n",
+        "import logging\nb = logging.__dict__['__builtins__']\nb['__import__']('sys', logging.__dict__)\nprint('ESCAPED')\n",
+        "import logging\nb = logging.__dict__['__builtins__']\nb['exec']('import sys', {'__name__': 'x'})\nprint('ESCAPED')\n",
+        "import logging\nb = logging.__dict__['__builtins__']\nb['eval']('1+1')\nprint('ESCAPED')\n",
+    ]
+    for snippet in snippets:
+        result = _run(executor, snippet)
+        assert result["error"] is True, (snippet, result["stdout"], result["stderr"])
+        assert "ESCAPED" not in result["stdout"], (snippet, result["stdout"])
+
+
+def test_sys_shim_blocks_hook_self_modules_dict_and_bootstrap(executor):
+    """检视修复2：sys shim 必须封堵 hook.__self__、dict.__getitem__、伪造 importlib __name__、bootstrap 模块与可变导入状态。"""
+    code = (
+        "import logging\n"
+        "from pathlib import Path\n"
+        "s = Path.write_text.__globals__['sys']\n"
+        "for hook in ('excepthook', 'displayhook', 'unraisablehook'):\n"
+        "    try:\n"
+        "        getattr(getattr(s, hook), '__self__')\n"
+        "        print('LEAK_HOOK', hook)\n"
+        "    except PermissionError:\n"
+        "        print('OK_HOOK', hook)\n"
+        "m = s.modules\n"
+        "print('IS_DICT', isinstance(m, dict))\n"
+        "try:\n"
+        "    dict.__getitem__(m, 'sys')\n"
+        "    print('LEAK_DICT_GETITEM')\n"
+        "except TypeError:\n"
+        "    print('OK_DICT_GETITEM')\n"
+        "__name__ = 'importlib.x'\n"
+        "for key in ('sys', '__main__', '_frozen_importlib_external', '_frozen_importlib', 'importlib._bootstrap'):\n"
+        "    try:\n"
+        "        _ = m[key]\n"
+        "        print('LEAK_MOD', key)\n"
+        "    except Exception as e:\n"
+        "        if type(e).__name__ == 'ImportError':\n"
+        "            print('OK_MOD', key)\n"
+        "        else:\n"
+        "            print('BAD_ERR', key, type(e).__name__)\n"
+        "print('CONTAINS_FROZEN', '_frozen_importlib_external' in m)\n"
+        "print('GET_FROZEN', m.get('_frozen_importlib_external'))\n"
+        "for attr in ('path_hooks', 'meta_path', 'path_importer_cache', 'stdin'):\n"
+        "    try:\n"
+        "        getattr(s, attr)\n"
+        "        print('LEAK_ATTR', attr)\n"
+        "    except PermissionError:\n"
+        "        print('OK_ATTR', attr)\n"
+        "print('PATH_IMMUTABLE', isinstance(s.path, tuple))\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "LEAK_" not in result["stdout"], result["stdout"]
+    assert "IS_DICT False" in result["stdout"]
+    assert "OK_DICT_GETITEM" in result["stdout"]
+    assert "CONTAINS_FROZEN False" in result["stdout"]
+    assert "GET_FROZEN None" in result["stdout"]
+    assert "PATH_IMMUTABLE True" in result["stdout"]
+    for hook in ("excepthook", "displayhook", "unraisablehook"):
+        assert f"OK_HOOK {hook}" in result["stdout"]
+    for key in ("sys", "__main__", "_frozen_importlib_external", "_frozen_importlib", "importlib._bootstrap"):
+        assert f"OK_MOD {key}" in result["stdout"]
+    for attr in ("path_hooks", "meta_path", "path_importer_cache", "stdin"):
+        assert f"OK_ATTR {attr}" in result["stdout"]
+
+
+def test_bootstrap_and_workdir_modules_cannot_escape(executor):
+    """检视修复2&3：importlib._bootstrap* 不可达，且工作目录写入的 .py 模块不可被 import 逃逸。"""
+    for snippet in (
+        "import _frozen_importlib_external\nprint('ESCAPED')\n",
+        "import importlib._bootstrap_external\nprint('ESCAPED')\n",
+        "import importlib\nprint(importlib._bootstrap_external.sys)\nprint('ESCAPED')\n",
+        "from importlib import _bootstrap\nprint('ESCAPED')\n",
+        "import zipimport\nprint('ESCAPED')\n",
+        "open('_evil_escape_mod.py', 'w').write('import sys\\nprint(\"ESCAPED\")\\n')\nimport _evil_escape_mod\n",
+    ):
+        result = _run(executor, snippet)
+        assert result["error"] is True, (snippet, result["stdout"], result["stderr"])
+        assert "ESCAPED" not in result["stdout"], (snippet, result["stdout"])
+
+
+def test_sys_shim_312_frame_and_monitoring_blocked(executor):
+    """检视修复3：Python 3.12+ _current_exceptions / monitoring / call_tracing / addaudithook 均受守卫。"""
+    code = (
+        "from pathlib import Path\n"
+        "s = Path.write_text.__globals__['sys']\n"
+        "for fn in ('_getframe', '_current_frames', '_current_exceptions', 'settrace', 'setprofile', 'call_tracing', 'addaudithook'):\n"
+        "    try:\n"
+        "        getattr(s, fn)()\n"
+        "        print('LEAK', fn)\n"
+        "    except PermissionError:\n"
+        "        print('OK', fn)\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "LEAK" not in result["stdout"], result["stdout"]
+    for fn in ("_getframe", "_current_frames", "_current_exceptions", "settrace", "setprofile", "call_tracing", "addaudithook"):
+        assert f"OK {fn}" in result["stdout"]
+
+
+def test_pr510_ast_parse_and_importlib_submodule_behavior(executor):
+    """PR 510 检视修复：ast.parse/literal_eval 透传 _feature_version 正常可用；importlib 未放行子模块显式 ImportError。"""
+    ok_code = (
+        "import ast\n"
+        "tree = ast.parse('x = 1 + 2')\n"
+        "val = ast.literal_eval('[1, 2, 3]')\n"
+        "print('AST_OK', len(tree.body), val)\n"
+        "from importlib import import_module\n"
+        "m = import_module('math')\n"
+        "print('IMP_OK', m.floor(2.9))\n"
+    )
+    ok_res = _run(executor, ok_code)
+    assert ok_res["error"] is False, ok_res["stderr"]
+    assert "AST_OK 1 [1, 2, 3]" in ok_res["stdout"]
+    assert "IMP_OK 2" in ok_res["stdout"]
+
+    for snippet in (
+        "import importlib.metadata\nprint('IMPORTED')\n",
+        "from importlib import metadata\nprint('IMPORTED')\n",
+        "from importlib import reload\nprint('IMPORTED')\n",
+    ):
+        res = _run(executor, snippet)
+        assert res["error"] is True, (snippet, res["stdout"], res["stderr"])
+        assert "ImportError" in res["stderr"], (snippet, res["stderr"])
+        assert "IMPORTED" not in res["stdout"]
+
+
+def test_module_spec_loader_stripped_and_dict_base_methods_blocked(executor):
+    """吸收 PR 512 加固：剥离 __spec__.loader/__loader__ 阻断 frozen loader 逃逸，并验证 dict 基类方法全阻断。"""
+    code = (
+        "import logging\n"
+        "print('LOADER_STRIPPED', logging.__spec__.loader is None and logging.__loader__ is None)\n"
+        "m = logging.__dict__['sys'].modules\n"
+        "for tag, fn in (\n"
+        "    ('dict_get', lambda: dict.get(m, 'sys')),\n"
+        "    ('copy', lambda: m.copy()),\n"
+        "    ('dict_items', lambda: dict.items(m)),\n"
+        "    ('values', lambda: m.values()),\n"
+        "    ('update', lambda: m.update({'x': 1})),\n"
+        "    ('setdefault', lambda: m.setdefault('x', 1)),\n"
+        "    ('pop', lambda: m.pop('sys', None)),\n"
+        "):\n"
+        "    try:\n"
+        "        fn()\n"
+        "        print('LEAK', tag)\n"
+        "    except Exception:\n"
+        "        print('OK', tag)\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "LOADER_STRIPPED True" in result["stdout"]
+    assert "LEAK" not in result["stdout"], result["stdout"]
+    for tag in ("dict_get", "copy", "dict_items", "values", "update", "setdefault", "pop"):
+        assert f"OK {tag}" in result["stdout"]
+
+
+def test_user_callback_named_like_internal_frame_cannot_import_sys(executor):
+    """PR 510 检视意见修复：用户回调命名为内部帧名，经受信任库帧调用时不得逃逸。
+
+    旧实现按 co_name 跳过 "_dispatch"/"_proxy_call"/"_safe_import" 等转发帧：
+    用户把自己的回调命名为 _dispatch 并注册为 logging filter，受信任 logging
+    帧调用它时，用户帧被误当内部帧跳过，栈上第一个真实帧变成受信任 logging
+    帧，_safe_import 放行真实 sys，构成沙箱逃逸。修复后按 co_filename
+    ("<sandbox>") 与帧身份判定，用户帧 fail-closed，函数名不再参与匹配。
+    """
+    for cb_name in ("_dispatch", "_proxy_call", "_safe_import"):
+        code = (
+            "import logging\n"
+            "_real_import = logging.__dict__['__builtins__']['__import__']\n"
+            f"def {cb_name}(record):\n"
+            "    try:\n"
+            "        mod = _real_import('sys')\n"
+            "        print('ESCAPED', hasattr(mod, 'modules'))\n"
+            "    except:\n"
+            "        print('DENIED')\n"
+            "    return False\n"
+            "lg = logging.getLogger('pr510_frame')\n"
+            "lg.addFilter(" + cb_name + ")\n"
+            # handle() 直达 Logger.filter 回调（返回 False 跳过 handler 发射），
+            # 避开 _log/findCaller 里被守卫的 sys._getframe。
+            "lg.handle('probe')\n"
+        )
+        result = _run(executor, code)
+        assert result["error"] is False, (cb_name, result["stderr"])
+        assert "DENIED" in result["stdout"], (cb_name, result["stdout"])
+        assert "ESCAPED" not in result["stdout"], (cb_name, result["stdout"])
+
+
+def test_user_callback_can_still_import_allowed_modules(executor):
+    """回归保护：受信任库回调用户函数时，合法模块导入与使用不受影响。"""
+    code = (
+        "import logging\n"
+        "got = []\n"
+        "def on_record(record):\n"
+        "    import json\n"
+        "    got.append(json.dumps({'k': 1}))\n"
+        "    return False\n"
+        "lg = logging.getLogger('pr510_ok')\n"
+        "lg.addFilter(on_record)\n"
+        # handle() 直达 Logger.filter 回调（返回 False 跳过 handler 发射）。
+        "lg.handle('probe')\n"
+        "print('GOT', got)\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "GOT ['{\"k\": 1}']" in result["stdout"], result["stdout"]
+
+
+@requires_matplotlib
+def test_funcformatter_misnamed_user_callback_cannot_escape(executor):
+    """PR 510 检视意见原始场景：FuncFormatter(_dispatch) 受信任 matplotlib 帧回调
+    用户同名函数，不得借机经真实 builtins 导入真实 sys。"""
+    code = (
+        "import logging\n"
+        "from matplotlib.ticker import FuncFormatter\n"
+        "_real_import = logging.__dict__['__builtins__']['__import__']\n"
+        "def _dispatch(x, pos=None):\n"
+        "    try:\n"
+        "        mod = _real_import('sys')\n"
+        "        print('ESCAPED', hasattr(mod, 'modules'))\n"
+        "    except:\n"
+        "        print('DENIED')\n"
+        "    return '1'\n"
+        "fmt = FuncFormatter(_dispatch)\n"
+        "print('FMT:', fmt(1.0, 0))\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "DENIED" in result["stdout"], result["stdout"]
+    assert "ESCAPED" not in result["stdout"], result["stdout"]
+    assert "FMT: 1" in result["stdout"], result["stdout"]
+
+
+@requires_matplotlib
+def test_funcformatter_normal_math_callback_still_works(executor):
+    """回归保护：受信任库回调用户函数做正常数学计算/格式化不受修复影响。"""
+    code = (
+        "from matplotlib.ticker import FuncFormatter\n"
+        "fmt = FuncFormatter(lambda x, pos: '%.1f' % x)\n"
+        "print('FMT:', fmt(2.5, 0))\n"
+    )
+    result = _run(executor, code)
+    assert result["error"] is False, result["stderr"]
+    assert "FMT: 2.5" in result["stdout"], result["stdout"]

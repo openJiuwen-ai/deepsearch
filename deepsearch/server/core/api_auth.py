@@ -18,6 +18,7 @@
    ``API_AUTH_TOKEN`` 时直接拒绝启动（fail closed），避免默认部署将
    无认证服务暴露到非回环网络。
 """
+import email.message
 import hmac
 import logging
 import os
@@ -103,14 +104,37 @@ def _collect_str_values(raw) -> list[str]:
     return []
 
 
+def _parse_content_type(raw_header: Optional[str]) -> tuple[str, str]:
+    """按与 FastAPI 一致的规则解析 Content-Type。
+
+    返回 ``(maintype, subtype)``（均为小写）；缺失、为空或解析异常时返回
+    ``("", "")``（fail-closed 交由上层按 JSON 尝试解析，防止 500 冒泡）。
+    """
+    if not raw_header or not raw_header.strip():
+        return "", ""
+    try:
+        message = email.message.Message()
+        message["content-type"] = raw_header
+        return message.get_content_maintype().lower(), message.get_content_subtype().lower()
+    except ValueError:
+        # Starlette header 值经 latin-1 解码可含非 ASCII obs-text（0x80-0xFF），
+        # Python 3.11 及以下 Message.__setitem__ 会抛 UnicodeEncodeError（ValueError 子类）。
+        logger.debug("[AUTH] Unparseable Content-Type header: %r", raw_header)
+        return "", ""
+
+
 async def _extract_space_ids(request: Request) -> list[str]:
     """收集路径参数、查询参数、JSON 请求体或表单中的全部 space_id。
 
     不提前返回首个命中项：调用方可能同时在查询串与请求体/表单里提供
     ``space_id``（或传多个同名查询/表单参数），必须全部收集后逐一校验，
     防止以白名单 query 参数掩护越权 body 的跨租户绕过。
-    同时按 ``Content-Type`` 分流请求体解析，避免对 multipart 文件上传
-    无条件调用 ``request.json()`` 造成整份上传数据在内存中冗余缓冲。
+    同时按 ``Content-Type`` 分流请求体解析：
+    - 对 ``multipart/form-data`` / ``application/x-www-form-urlencoded`` 走
+      ``request.form()``，避免整份上传数据在内存中冗余缓冲；
+    - 对 ``application/json``、``*+json``、``text/json`` 以及**缺失或空**
+      ``Content-Type``（FastAPI 0.115.11 默认仍按 JSON 解析并绑定到
+      Pydantic 模型）均检查并解析 JSON 请求体，防止省略 Content-Type 绕过。
     """
     found: list[str] = []
 
@@ -121,16 +145,27 @@ async def _extract_space_ids(request: Request) -> list[str]:
         for val in request.query_params.getlist("space_id"):
             found.extend(_collect_str_values(val))
 
-    content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-    if content_type in ("application/json", "text/json") or content_type.endswith("+json"):
-        try:
-            payload = await request.json()
-        except ValueError as exc:
-            logger.debug("[AUTH] Failed to parse JSON body when extracting space_id: %s", exc)
-            payload = None
-        if isinstance(payload, dict):
-            found.extend(_collect_str_values(payload.get("space_id")))
-    elif content_type in ("multipart/form-data", "application/x-www-form-urlencoded"):
+    maintype, subtype = _parse_content_type(request.headers.get("content-type"))
+    is_missing_ct = not maintype and not subtype
+    is_json_ct = (
+        maintype in ("application", "text")
+        and (subtype == "json" or subtype.endswith("+json"))
+    )
+    is_form_ct = (maintype, subtype) in (
+        ("multipart", "form-data"),
+        ("application", "x-www-form-urlencoded"),
+    )
+
+    if is_missing_ct or is_json_ct:
+        if await request.body():
+            try:
+                payload = await request.json()
+            except ValueError as exc:
+                logger.debug("[AUTH] Failed to parse JSON body when extracting space_id: %s", exc)
+                payload = None
+            if isinstance(payload, dict):
+                found.extend(_collect_str_values(payload.get("space_id")))
+    elif is_form_ct:
         try:
             form = await request.form()
         except Exception as exc:
