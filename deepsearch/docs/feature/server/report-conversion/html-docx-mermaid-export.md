@@ -19,7 +19,7 @@
 - DOCX 列表嵌套按列表类型显式分支：同类型嵌套（`ul→ul` / `ol→ol`）沿用同一编号并增加缩进层级；异类型嵌套（如 `ul` 内含 `ol`）创建独立编号，避免编号串号。
 - Mermaid 代码块通过纯 Python SVG 渲染器（`mermaid_renderer` + `chart_svg`）渲染为内联 SVG，不依赖外部命令行工具。
 - xychart 和 timeline Mermaid 会做预处理以提升离线渲染稳定性。
-- DOCX 表格、字体和标题会做后处理规范化。
+- DOCX 表格、字体和标题会做后处理规范化；标题归一化识别 ``` 与 ~~~ 围栏以及 4 空格 / tab 缩进的代码块，块内以 `#` 开头的行原样保留。
 - `/reports/convert` 的默认 HTML 使用既有基础页面外壳；开启 HTML 美化时在共享 HTML fragment 上添加语义结构和 LLM CSS。
 - 支持项目生成器输出的纵向/横向 `xychart-beta`、`pie` 和 `timeline` Mermaid 图表。
 - HTML 输出文本转义的内联 SVG；DOCX 使用 Pillow 在内存中生成 PNG 并通过 `BytesIO` 插入。
