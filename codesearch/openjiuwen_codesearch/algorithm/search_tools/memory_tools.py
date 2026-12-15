@@ -1,6 +1,7 @@
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
 import logging
+import re
 
 from openjiuwen_codesearch.algorithm.search_tools.registry import ToolOutcome, ToolSpec
 
@@ -19,8 +20,8 @@ DELETE_SCHEMA = {
             "properties": {
                 "snippet_ids": {
                     "type": "array",
-                    "items": {"type": "integer"},
-                    "description": "List of the snippet IDs to delete from memory.",
+                    "items": {"type": "string"},
+                    "description": "Copy the snippet IDs to delete from memory as decimal strings.",
                 },
                 "reasoning": {
                     "type": "string",
@@ -48,8 +49,8 @@ SUBMIT_SCHEMA = {
             "properties": {
                 "snippet_ids": {
                     "type": "array",
-                    "items": {"type": "integer"},
-                    "description": "List of the snippet IDs to keep. Order them by relevance (most relevant first).",
+                    "items": {"type": "string"},
+                    "description": "Copy the snippet IDs as decimal strings, most relevant first.",
                 }
             },
             "required": ["snippet_ids"],
@@ -58,8 +59,22 @@ SUBMIT_SCHEMA = {
 }
 
 
+def _parse_snippet_ids(values: list) -> list[int]:
+    """解析片段 ID，兼容仍在 JSON 安全整数范围内的旧调用。"""
+    ids = []
+    for value in values:
+        if isinstance(value, str) and re.fullmatch(r"0|[1-9][0-9]{0,18}", value):
+            ids.append(int(value))
+        elif type(value) is int and 0 <= value < 2**53:
+            ids.append(value)
+    return ids
+
+
 async def execute_delete(env, args: dict) -> ToolOutcome:
-    snippet_ids = args.get("snippet_ids", [])
+    requested_ids = args.get("snippet_ids")
+    if not isinstance(requested_ids, list):
+        return ToolOutcome(message="Provide snippet_ids as a list of decimal strings.")
+    snippet_ids = _parse_snippet_ids(requested_ids)
     reasoning = args.get("reasoning", "")
     deleted = env.working_memory.delete(snippet_ids)
     logger.info("Agent deleted %d snippets. Reasoning: %s", deleted, reasoning)
@@ -79,22 +94,26 @@ async def execute_delete(env, args: dict) -> ToolOutcome:
 
 
 async def execute_submit(env, args: dict) -> ToolOutcome:
-    snippet_ids = [sid for sid in args.get("snippet_ids", []) if isinstance(sid, int)]
+    requested_ids = args.get("snippet_ids")
+    if not isinstance(requested_ids, list):
+        return ToolOutcome(message="Provide snippet_ids as a list of decimal strings.")
+    saved = env.working_memory.saved
+    snippet_ids = [sid for sid in _parse_snippet_ids(requested_ids) if sid in saved][:env.search_topk]
+    if requested_ids and not snippet_ids:
+        return ToolOutcome(message="Copy at least one saved snippet ID exactly as a decimal string.")
     logger.info("   ✅ Agent submitted %d final snippets.", len(snippet_ids))
 
     # Merge submitted snippets from working memory into persistent memory
-    for sid in snippet_ids[: env.search_topk]:
-        if sid in env.working_memory.saved:
-            ranges = env.working_memory.saved[sid]
-            env.memory.add_ranges(env.working_memory.cache[sid], ranges)
+    for sid in snippet_ids:
+        env.memory.add_ranges(env.working_memory.cache[sid], saved[sid])
 
     if hasattr(env, "past_queries"):
         recorded_query = env.query if getattr(env, "issue_text", None) else "Initial Issue Search"
         env.past_queries.append(
-            f"Query: '{recorded_query}' -> Submitted Snippets: {snippet_ids[:env.search_topk]}"
+            f"Query: '{recorded_query}' -> Submitted Snippets: {snippet_ids}"
         )
 
-    return ToolOutcome(submitted_ids=snippet_ids[: env.search_topk])
+    return ToolOutcome(submitted_ids=snippet_ids)
 
 
 DELETE_SPEC = ToolSpec(name="delete_snippets", schema=DELETE_SCHEMA, executor=execute_delete)
