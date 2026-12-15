@@ -109,9 +109,12 @@ For secondary development, customized deployment, or source-level debugging:
 
 ### CodeSearch quick start
 
-```
+Run these commands from the repository root.
+
+```sh
+pip install -e ./base -e './codesearch[dev,milvus,llm,server]'
+
 # Index a local repository
-pip install -e ../base -e '.[dev,milvus,llm,server]'
 codesearch index --repo /path/to/your/repo --collection my_repo
 
 # Search with natural language (configure CODESEARCH_LLM_API_KEY etc. in .env)
