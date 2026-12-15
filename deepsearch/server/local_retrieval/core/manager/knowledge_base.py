@@ -2193,6 +2193,9 @@ async def document_upload(
 
             if create_result.code == status.HTTP_200_OK:
                 success_count += 1
+                # 同一请求里 doc_list 出现重复 ID 时，后面的同 ID 文件按已存在跳过，
+                # 避免覆盖已写入的文件后又因记录已存在而删掉它
+                existing_doc_ids.add(doc_id)
                 uploaded_docs.append(
                     DocumentUploadResponse(
                         id=doc_id,

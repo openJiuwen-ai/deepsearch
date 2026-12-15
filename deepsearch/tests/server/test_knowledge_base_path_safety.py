@@ -337,3 +337,46 @@ def test_upload_route_passes_safe_identifiers_to_manager(client, monkeypatch):
 
     assert response.status_code == status.HTTP_200_OK
     assert (captured["space_id"], captured["kb_id"]) == ("space-1", "kb-1")
+
+
+class _MemoryUpload:
+    def __init__(self, filename, content):
+        self.filename = filename
+        self._content = content
+
+    async def read(self):
+        return self._content
+
+
+@pytest.mark.asyncio
+async def test_document_upload_skips_duplicate_doc_id_in_same_request(knowledge_base_root, monkeypatch):
+    # metadata.doc_list 里同一个 doc_id 出现两次时，第二个文件不能覆盖并删掉第一个已入库的文件
+    _mock_knowledge_base_repository(monkeypatch)
+    monkeypatch.setattr(kb_manager, "kb_obs_misconfigured_message", lambda: None)
+    monkeypatch.setattr(kb_manager, "knowledge_base_requires_obs", lambda: False)
+    monkeypatch.setattr(
+        kb_manager.knowledge_base_repository,
+        "document_id_list",
+        lambda **_: ResponseModel(code=status.HTTP_200_OK, message="Success", data=[]),
+    )
+    created = set()
+
+    def fake_create(doc_data):
+        if doc_data["doc_id"] in created:
+            return ResponseModel(code=status.HTTP_400_BAD_REQUEST, message="doc exists")
+        created.add(doc_data["doc_id"])
+        return ResponseModel(code=status.HTTP_200_OK, message="Success", data=None)
+
+    monkeypatch.setattr(kb_manager.knowledge_base_repository, "document_create", fake_create)
+
+    response = await kb_manager.document_upload(
+        space_id="space-1",
+        kb_id="kb-1",
+        files=[_MemoryUpload("first.pdf", b"first"), _MemoryUpload("second.pdf", b"second")],
+        metadata={"doc_list": ["doc-a", "doc-a"]},
+    )
+
+    assert response.code == status.HTTP_200_OK
+    stored = knowledge_base_root / "space-1" / "kb-1" / "doc-a.pdf"
+    assert stored.read_bytes() == b"first"
+    assert created == {"doc-a"}
