@@ -144,10 +144,7 @@ class RetropusSearchAgentConfig(BaseModel):
 
         return cls(
             retriever=retriever,
-            index_dir=(
-                _first_env("RETROPUS_INDEX_DIR", default=defaults.index_dir)
-                or defaults.index_dir
-            ),
+            index_dir=os.getenv("RETROPUS_INDEX_DIR", defaults.index_dir),
             max_tool_calls=_int_env(
                 "MAX_TOOL_CALLS", default=defaults.max_tool_calls
             ),
