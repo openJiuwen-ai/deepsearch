@@ -34,6 +34,10 @@ Retropus 工具与配置见 [retropus-agent.md](../framework/retropus-agent.md)�
 | `delete_snippets` | 从记忆删除误检片段（要求给出理由） |
 | `submit_final_snippets` | 提交最终片段 ID，结束检索 |
 
+`delete_snippets` 和 `submit_final_snippets` 的 `snippet_ids` 使用十进制字符串（如
+`["9007199254740993"]`），避免大整数经过工具调用时丢失精度。旧调用中的 JSON
+安全整数仍可使用。提交列表非空但没有可用的已保存 ID 时，工具提示重新提交。
+
 ## 片段记忆（domain/memory.py）
 
 - 检索命中经过滤模型提取后，以"chunk → 行区间列表"入记忆，重叠/相邻区间自动合并；
