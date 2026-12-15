@@ -42,9 +42,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import logging
 import os
+import socket
 import sys
 import threading
 import uuid
@@ -52,6 +54,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import PlainTextResponse
@@ -309,38 +312,70 @@ def _web_search_config_for_agent(web_search_in: WebSearchEngineFieldsIn) -> dict
     return WebSearchEngineConfig.model_validate(combined).model_dump()
 
 
+_INTERNAL_HOSTNAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost"})
+_INTERNAL_HOST_SUFFIXES = (".local", ".localhost", ".internal", ".home.arpa", ".lan")
+
+
+def _is_non_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+    )
+
+
 def _validate_external_http_url(url: str, field_name: str) -> None:
     """Reject non-HTTP(S) schemes and loopback/private/link-local hosts to prevent SSRF."""
     if not url:
         return
-    import ipaddress
-    from urllib.parse import urlparse
-
     parsed = urlparse(url.strip())
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"{field_name} must use http or https scheme")
-    host = (parsed.hostname or "").strip().lower()
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
     if not host:
         raise ValueError(f"{field_name} must include a valid hostname")
-    if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
+    if host in _INTERNAL_HOSTNAMES or host.endswith(_INTERNAL_HOST_SUFFIXES):
         raise ValueError(f"{field_name} cannot target loopback or local host '{host}'")
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
+        try:
+            addrinfos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except OSError as exc:
+            raise ValueError(f"{field_name} hostname '{host}' could not be resolved") from exc
+        if not addrinfos:
+            raise ValueError(f"{field_name} hostname '{host}' resolved to no addresses")
+        for info in addrinfos:
+            resolved_host = info[4][0]
+            resolved_ip = ipaddress.ip_address(resolved_host.split("%", 1)[0])
+            if _is_non_public_ip(resolved_ip):
+                raise ValueError(
+                    f"{field_name} hostname '{host}' resolves to non-public IP address '{resolved_ip}'"
+                )
         return
-    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+    if _is_non_public_ip(ip):
         raise ValueError(f"{field_name} cannot target non-public IP address '{host}'")
 
 
 def _web_fetch_provider_config_for_agent(fetch_in: WebFetchProviderFieldsIn) -> dict[str, Any]:
     """Merge request fetch-provider fields with defaults and return a validated dict."""
-    from_request = fetch_in.model_dump()
+    from_request = fetch_in.model_dump(exclude_unset=True)
     if from_request.get("base_url"):
         _validate_external_http_url(str(from_request["base_url"]), "web_fetch_provider_config.base_url")
+    raw_api_key = (
+        from_request["api_key"]
+        if "api_key" in from_request
+        else _bytearray_to_str(_AC_CONFIG.web_fetch_provider_config.api_key)
+    )
     combined: dict[str, Any] = {
         **_AC_CONFIG.web_fetch_provider_config.model_dump(),
         **from_request,
-        "api_key": bytearray((from_request.get("api_key") or ""), "utf-8"),
+        "api_key": bytearray((raw_api_key or ""), "utf-8"),
     }
     validated = WebFetchProviderConfig.model_validate(combined)
     provider_name = normalize_fetch_provider_name(validated.provider_name)
