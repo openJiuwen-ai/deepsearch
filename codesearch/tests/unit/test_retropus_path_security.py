@@ -15,6 +15,7 @@ def _make_tools(repo_dir):
         max_read_lines=200,
         feat_ban_tests=False,
         feat_delete_snippets=False,
+        feat_second_file_probe=False,
     )
     attrs = {
         "_issue_about_tests": False,
@@ -81,3 +82,23 @@ def test_spans_to_hits_blocks_traversal_and_reads_valid_span(tmp_path):
     assert by_path["mod.py"] == "beta\ngamma"
     assert by_path["../secret.txt"] == ""
     assert by_path[str(outside.resolve())] == ""
+
+
+def test_graph_expand_tools_reject_traversal_existence_probe(tmp_path):
+    """Verify expand_file_defs and expand_imports reject out-of-repo paths."""
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    outside = tmp_path / "secret.py"
+    outside.write_text("SECRET = 1\n", encoding="utf-8")
+
+    tools = _make_tools(repo_dir)
+    res_defs = tools.expand_file_defs("../secret.py")
+    assert "outside repository" in res_defs
+
+    def _fail_neighbors(*_args, **_kwargs):
+        raise AssertionError("neighbors must not be queried for out-of-repo paths")
+
+    fake_index = SimpleNamespace(known_files=set(), neighbors=_fail_neighbors)
+    setattr(tools, "_import_index", fake_index)
+    res_imports = tools.expand_imports(path="../secret.py")
+    assert "No in-repo import neighbors found" in res_imports

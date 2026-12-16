@@ -190,18 +190,21 @@ class GraphExpandTools:
         self._defs_by_file: Optional[Dict[str, List[Tuple[int, int, Any]]]] = None
 
     def expand_file_defs(self, path: str, query: Optional[str] = None) -> str:
+        rel = normalize_rel_path(path)
+        if not rel:
+            return "expand_file_defs: empty path."
+        target = self._resolve_repo_path(rel)
+        if target is None:
+            return f"expand_file_defs: path outside repository: {rel}"
+        if not target.is_file():
+            return f"expand_file_defs: file not found: {rel}"
+
         from openjiuwen_codesearch.algorithm.prompts.retropus import (  # noqa: PLC0415
             EXPAND_DEFS_HEADER,
         )
         from openjiuwen_codesearch.retropus.retrievers.bm25 import (  # noqa: PLC0415
             definition_label,
         )
-
-        rel = normalize_rel_path(path)
-        if not rel:
-            return "expand_file_defs: empty path."
-        if (self.repo_dir / rel).is_file() is False:
-            return f"expand_file_defs: file not found: {rel}"
         self._expanded_files.add(rel)
         if self.config.feat_second_file_probe:
             self._second_file_probed = True
@@ -484,7 +487,11 @@ class GraphExpandTools:
         seen_rows: set[Tuple[str, str, str, str]] = set()
         rows: List[str] = []
         for seed in seed_files:
-            if seed not in index.known_files and not (self.repo_dir / seed).is_file():
+            seed_path = self._resolve_repo_path(seed)
+            if seed_path is None:
+                rows.append(f"  [skip] {seed} — path outside repository")
+                continue
+            if seed not in index.known_files and not seed_path.is_file():
                 rows.append(f"  [skip] {seed} — not in knowledge graph / worktree")
                 continue
             neighbors = index.neighbors(
