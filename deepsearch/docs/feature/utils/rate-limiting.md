@@ -45,7 +45,7 @@ QPS 限流工具用于控制 web 搜索等外部请求的并发速率，避免�
 
 ## 边界与错误处理
 
-- 当前实现只在 `_limiter is None` 时创建 limiter；修改 QPS 后如果已有 limiter，需注意旧 limiter 复用行为。
+- QPS 值发生变化后，后续获取许可时使用新速率。重复设置同一个值会继续使用已有的限流器及其用量。
 - 超时异常会包装为 `CustomRuntimeException`。
 - 装饰器只支持 async function。
 

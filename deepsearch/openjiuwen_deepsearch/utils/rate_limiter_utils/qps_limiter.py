@@ -34,7 +34,11 @@ class QPSRateLimiter:
 
     def set_max_qps(self, max_qps: Optional[Union[int, float]]) -> None:
         """设置 QPS 限制值"""
-        self._max_qps = float(max_qps) if max_qps is not None else None
+        new_max_qps = float(max_qps) if max_qps is not None else None
+        if self._max_qps == new_max_qps:
+            return
+        self._max_qps = new_max_qps
+        self._limiter = None
         logger.info(f"[QPSRateLimiter] Set max_qps to {self._max_qps}")
 
     async def acquire(self) -> None:
