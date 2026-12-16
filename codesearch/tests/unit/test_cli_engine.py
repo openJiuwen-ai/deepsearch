@@ -25,14 +25,14 @@ def test_cli_sets_retropus_engine_and_index_dir(monkeypatch, tmp_path: Path, ind
     with (
         patch("openjiuwen_codesearch.cli.CodeSearchRetriever", return_value=fake) as ctor,
         patch("openjiuwen_codesearch.cli.CodeSearchConfig.from_env") as from_env,
-        pytest.raises(SystemExit) as exit_info,
+        patch("openjiuwen_codesearch.cli.sys.exit") as exit_cli,
     ):
         cfg = from_env.return_value
         cfg.agent.engine = "graph"
         cfg.retropus.index_dir = "./output/retropus"
         main()
 
-    assert exit_info.value.code == 0
+    exit_cli.assert_called_once_with(0)
     assert cfg.agent.engine == "retropus"
     assert cfg.retropus.index_dir == ("./output/retropus" if index_dir is None else index_dir)
     ctor.assert_called_once()

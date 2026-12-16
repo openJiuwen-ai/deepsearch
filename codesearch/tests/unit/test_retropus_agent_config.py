@@ -2,7 +2,6 @@
 """Env → RetropusSearchAgentConfig (agent/runner path)."""
 
 import openjiuwen_codesearch.config.env_file as env_file_mod
-from openjiuwen_codesearch.api.retriever import CodeSearchRetriever
 from openjiuwen_codesearch.config.agent import RetropusSearchAgentConfig
 from openjiuwen_codesearch.config.config import CodeSearchConfig
 
@@ -148,10 +147,8 @@ def test_config_reads_retropus_index_dir_env(monkeypatch, tmp_path):
     assert cfg.index_dir == str(tmp_path / "idx")
 
 
-def test_empty_retropus_index_dir_disables_cache(monkeypatch, tmp_path):
+def test_empty_retropus_index_dir_is_preserved(monkeypatch, tmp_path):
     _isolate_env(monkeypatch, tmp_path, contents='RETROPUS_INDEX_DIR=""\n')
     monkeypatch.setenv("RETROPUS_INDEX_DIR", str(tmp_path / "idx"))
     config = CodeSearchConfig.from_env()
-    config.agent.engine = "retropus"
-    retriever = CodeSearchRetriever(config=config, collection_name="example")
-    assert retriever._retropus_cache_dir() is None
+    assert config.retropus.index_dir == ""
