@@ -21,6 +21,14 @@ from openjiuwen_codesearch.config.agent import DEFAULT_ENGINE
 logger = logging.getLogger(__name__)
 
 
+def _positive_top_k(value: str) -> int:
+    """解析 CLI 搜索结果上限。"""
+    limit = int(value)
+    if limit < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return limit
+
+
 async def _run(args: argparse.Namespace) -> int:
     config = CodeSearchConfig.from_env()
     if args.milvus_host:
@@ -151,7 +159,12 @@ def main() -> None:
     p_search.add_argument("--query-file", default="")
     p_search.add_argument("--collection", default="local_repo")
     p_search.add_argument("--revision", default="local")
-    p_search.add_argument("--top-k", type=int, default=20)
+    p_search.add_argument(
+        "--top-k",
+        type=_positive_top_k,
+        default=20,
+        help="Maximum number of search results (positive integer)",
+    )
 
     p_coder = sub.add_parser("coder", help="Run the agentic issue resolver")
     p_coder.add_argument("--query", default="")
