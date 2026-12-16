@@ -36,12 +36,17 @@ TContext = TypeVar("TContext")
 
 def _read_span_text(repo_dir: Path, file_path: str, start: int, end: int) -> str:
     try:
-        full = repo_dir / file_path
+        candidate = Path(file_path)
+        if not file_path or candidate.is_absolute() or ".." in candidate.parts:
+            return ""
+        root = repo_dir.resolve()
+        full = (root / candidate).resolve()
+        full.relative_to(root)
         lines = full.read_text(encoding="utf-8", errors="replace").splitlines()
         # retropus spans are 1-indexed inclusive
         chunk = lines[max(0, start - 1): end]
         return "\n".join(chunk)
-    except OSError:
+    except (OSError, ValueError):
         return ""
 
 
