@@ -109,9 +109,12 @@ pip install -e '.[workflow,milvus,embed]'   # 按需启用
 
 ### CodeSearch 快速上手
 
-```
+在仓库根目录执行以下命令。
+
+```sh
+pip install -e ./base -e './codesearch[dev,milvus,llm,server]'
+
 # 索引一个本地仓库
-pip install -e ../base -e '.[dev,milvus,llm,server]'
 codesearch index --repo /path/to/your/repo --collection my_repo
 
 # 用自然语言检索（需在 .env 配置 CODESEARCH_LLM_API_KEY 等）
