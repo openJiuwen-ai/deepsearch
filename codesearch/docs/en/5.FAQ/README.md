@@ -72,6 +72,8 @@ Yes. After `codesearch --engine retropus index …`, KG + BM25 are written under
 `RETROPUS_INDEX_DIR/<collection>/` (default `./output/retropus/`). A later
 `codesearch --engine retropus search --collection …` reloads that dump. Use
 `--reset` (or change fingerprint knobs such as `CHUNK_SIZE`) to rebuild.
+Set `RETROPUS_INDEX_DIR=""` or pass `--index-dir ""` before the subcommand
+to keep the index in memory for the current process.
 
 **What do the termination values mean?**
 

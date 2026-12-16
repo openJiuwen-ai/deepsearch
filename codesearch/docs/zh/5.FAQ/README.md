@@ -105,6 +105,8 @@ export CODESEARCH_INDEX_ROOTS="/data/repos"
 `RETROPUS_INDEX_DIR/<collection>/`（默认 `./output/retropus/`），随后
 `codesearch --engine retropus search --collection …` 会加载该落盘缓存。
 `--reset` 或改动指纹相关配置（如 `CHUNK_SIZE`）会触发重建。
+设置 `RETROPUS_INDEX_DIR=""`，或在子命令前传入 `--index-dir ""`，
+可将索引仅保留在当前进程的内存中。
 
 **跑 ContextBench 报找不到目录 / clone 很慢？**  
 ContextBench **不是** git submodule，产品构建、单测和流水线都不需要它。
