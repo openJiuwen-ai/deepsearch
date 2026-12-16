@@ -21,12 +21,14 @@ def test_worker_script_blocks_posix_spawn_low_level_modules_and_os_open():
         '"posix_spawnp"',
         '"fork"',
         '"open"',
+        '"open_code"',
         '"unlink"',
         '"remove"',
         '"symlink"',
         "_io.open = _safe_open",
+        "_io.FileIO = _blocked_fileio",
         "os.path.realpath",
-        "_low_mod_name",
+        "_low_level_os_mods",
     ):
         assert guard_token in _WORKER_SCRIPT, f"Missing sandbox guard for {guard_token}"
 
@@ -42,6 +44,13 @@ def test_sandbox_runtime_blocks_os_open_io_open_write_and_posix_spawn(tmp_path):
     guard_start = _WORKER_SCRIPT.index("_real_write_dirs =")
     guard_end = _WORKER_SCRIPT.index("# Phase 3:")
     guard_code = _WORKER_SCRIPT[guard_start:guard_end]
+    symlink_path = work_dir / "escape_link.txt"
+    has_symlink = False
+    try:
+        symlink_path.symlink_to(outside_read)
+        has_symlink = True
+    except OSError:
+        has_symlink = False
     prelude = (
         "import os, io, sys, json, builtins\n"
         f"_work_dir = os.path.abspath({str(work_dir)!r})\n"
@@ -49,6 +58,7 @@ def test_sandbox_runtime_blocks_os_open_io_open_write_and_posix_spawn(tmp_path):
         "_read_dirs = [_work_dir]\n"
         "_os = os\n"
         "_orig_open = builtins.open\n"
+        "_low_level_os_mods = [sys.modules[m] for m in ('posix', 'nt') if m in sys.modules]\n"
     )
     epilogue = (
         "\nresults = {}\n"
@@ -58,9 +68,19 @@ def test_sandbox_runtime_blocks_os_open_io_open_write_and_posix_spawn(tmp_path):
         f"try:\n    io.open({str(outside_read)!r}, 'r')\n"
         "    results['io_open'] = 'ALLOWED'\n"
         "except PermissionError:\n    results['io_open'] = 'BLOCKED'\n"
+        f"try:\n    io.FileIO({str(outside_read)!r}, 'r')\n"
+        "    results['io_fileio'] = 'ALLOWED'\n"
+        "except PermissionError:\n    results['io_fileio'] = 'BLOCKED'\n"
+        f"try:\n    io.open_code({str(outside_read)!r})\n"
+        "    results['io_open_code'] = 'ALLOWED'\n"
+        "except PermissionError:\n    results['io_open_code'] = 'BLOCKED'\n"
         f"try:\n    open({str(outside_write)!r}, 'w')\n"
         "    results['outside_write'] = 'ALLOWED'\n"
         "except PermissionError:\n    results['outside_write'] = 'BLOCKED'\n"
+        f"if {has_symlink!r}:\n"
+        f"    try:\n        open({str(symlink_path)!r}, 'r')\n"
+        "        results['symlink_read'] = 'ALLOWED'\n"
+        "    except PermissionError:\n        results['symlink_read'] = 'BLOCKED'\n"
         "if hasattr(os, 'posix_spawn'):\n"
         "    try:\n        os.posix_spawn('/bin/sh', ['sh', '-c', 'id'], {})\n"
         "        results['posix_spawn'] = 'ALLOWED'\n"
@@ -79,7 +99,11 @@ def test_sandbox_runtime_blocks_os_open_io_open_write_and_posix_spawn(tmp_path):
     res = json.loads(proc.stdout.strip().splitlines()[-1])
     assert res["os_open"] == "BLOCKED"
     assert res["io_open"] == "BLOCKED"
+    assert res["io_fileio"] == "BLOCKED"
+    assert res["io_open_code"] == "BLOCKED"
     assert res["outside_write"] == "BLOCKED"
     assert not outside_write.exists()
+    if has_symlink:
+        assert res["symlink_read"] == "BLOCKED"
     if "posix_spawn" in res:
         assert res["posix_spawn"] == "BLOCKED"

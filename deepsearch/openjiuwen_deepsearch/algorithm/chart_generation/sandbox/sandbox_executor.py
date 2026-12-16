@@ -227,22 +227,48 @@ for _mod_name in ['ctypes', '_ctypes', 'subprocess', 'shutil', 'pickle', 'marsha
         del sys.modules[_mod_name]
 
 # 封装 sys.modules，防止用户代码直接访问危险模块
+# 先在封装 sys.modules 之前捕获底层 posix/nt 模块引用，供后续打补丁使用
+_low_level_os_mods = [
+    sys.modules[_m]
+    for _m in ("posix", "nt")
+    if _m in sys.modules and sys.modules[_m] is not None
+]
+
 class _SafeModulesDict(dict):
     """安全的 sys.modules 包装器，阻止访问危险模块"""
+    def _is_blocked_key(self, key):
+        return isinstance(key, str) and key.split('.')[0] in _restricted
+
     def __getitem__(self, key):
-        if key.split('.')[0] in _restricted:
+        if self._is_blocked_key(key):
             raise ImportError(f"Access to module '{key}' is blocked in sandbox.")
         return super().__getitem__(key)
 
     def get(self, key, default=None):
-        if key.split('.')[0] in _restricted:
+        if self._is_blocked_key(key):
             return default  # 返回 None 而不是模块
         return super().get(key, default)
 
     def __contains__(self, key):
-        if key.split('.')[0] in _restricted:
+        if self._is_blocked_key(key):
             return False  # 隐藏危险模块的存在
         return super().__contains__(key)
+
+    def pop(self, key, *args):
+        if self._is_blocked_key(key):
+            if args:
+                return args[0]
+            raise KeyError(key)
+        return super().pop(key, *args)
+
+    def items(self):
+        return [(k, v) for k, v in super().items() if not self._is_blocked_key(k)]
+
+    def values(self):
+        return [v for k, v in super().items() if not self._is_blocked_key(k)]
+
+    def keys(self):
+        return [k for k in super().keys() if not self._is_blocked_key(k)]
 
 # 创建安全包装的 sys.modules
 _safe_modules = _SafeModulesDict(sys.modules)
@@ -414,11 +440,23 @@ def _safe_open(file, mode="r", *a, **kw):
 builtins.open = _safe_open
 import io as _io
 _io.open = _safe_open
+def _blocked_fileio(*a, **kw):
+    raise PermissionError("io.FileIO() is not allowed in the sandbox.")
+def _blocked_open_code(*a, **kw):
+    raise PermissionError("io.open_code() is not allowed in the sandbox.")
+_io.FileIO = _blocked_fileio
+if hasattr(_io, "open_code"):
+    _io.open_code = _blocked_open_code
+_c_io = sys.modules.get("_io")
+if _c_io is not None:
+    _c_io.open = _safe_open
+    _c_io.FileIO = _blocked_fileio
+    if hasattr(_c_io, "open_code"):
+        _c_io.open_code = _blocked_open_code
 
 # ── Dangerous os / posix / nt functions ─────────────────────────
 _os_targets = [_os]
-for _low_mod_name in ("posix", "nt"):
-    _low_mod = sys.modules.get(_low_mod_name)
+for _low_mod in globals().get("_low_level_os_mods", ()):
     if _low_mod is not None and _low_mod is not _os:
         _os_targets.append(_low_mod)
 
@@ -430,7 +468,7 @@ for _fn_name in (
     "spawnv", "spawnve", "spawnvp", "spawnvpe",
     "posix_spawn", "posix_spawnp",
     "fork", "forkpty", "openpty",
-    "open", "fdopen",
+    "open", "fdopen", "open_code",
     "remove", "unlink", "rmdir", "rename", "replace",
     "chmod", "chown", "lchown", "symlink", "link",
     "kill", "killpg",
@@ -440,6 +478,10 @@ for _fn_name in (
             def _blocked(*a, _n=_fn_name, **kw):
                 raise PermissionError(f"os.{_n}() is not allowed in the sandbox.")
             setattr(_target_mod, _fn_name, _blocked)
+
+_os_targets.clear()
+if "_low_level_os_mods" in globals():
+    del _low_level_os_mods
 
 # ════════════════════════════════════════════════════════════════
 # Phase 3: 构建 exec 命名空间并执行用户代码
