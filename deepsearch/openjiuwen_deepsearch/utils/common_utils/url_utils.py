@@ -517,6 +517,15 @@ def validate_embedding_service_url(url: str) -> None:
     )
 
 
+def validate_search_result_url(url: str) -> None:
+    """Require a public HTTP(S) destination for provider-supplied search results."""
+    _validate_http_url_for_ssrf(
+        url,
+        relaxed=False,
+        service_label="search result url",
+    )
+
+
 def validate_search_service_url(url: str) -> None:
     """
     Validate user-configured web search service URL to reduce SSRF risk.

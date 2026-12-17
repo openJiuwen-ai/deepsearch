@@ -18,7 +18,10 @@ from openjiuwen_deepsearch.common.common_constants import (
     MAX_URL_LENGTH,
 )
 from openjiuwen_deepsearch.utils.common_utils.text_utils import truncate_string
-from openjiuwen_deepsearch.utils.common_utils.url_utils import validate_search_service_url
+from openjiuwen_deepsearch.utils.common_utils.url_utils import (
+    validate_search_result_url,
+    validate_search_service_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -202,7 +205,7 @@ class HarnessWebSearchAPIWrapper(BaseModel, Generic[T]):
         if not url:
             return {}
         try:
-            validate_search_service_url(url)
+            validate_search_result_url(url)
             timeout_seconds = self._resolved_timeout_seconds(provider=self.resolved_provider, minimum=5)
             return WebFetchWebpageAdapter.fetch_webpage_sync(url, timeout_seconds)
         except Exception as exc:  # noqa: BLE001

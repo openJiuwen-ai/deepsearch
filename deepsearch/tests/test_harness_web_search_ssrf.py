@@ -71,7 +71,7 @@ def test_fetch_url_blocks_ssrf_targets_before_network_call(blocked_url: str):
 def test_fetch_url_allows_validated_public_url():
     wrapper = HarnessWebSearchAPIWrapper(provider="bocha", fetch_webpage=True)
     with (
-        patch.object(_API_WRAPPER, "validate_search_service_url") as mock_validate,
+        patch.object(_API_WRAPPER, "validate_search_result_url") as mock_validate,
         patch.object(
             WebFetchWebpageAdapter,
             "fetch_webpage_sync",
@@ -82,3 +82,14 @@ def test_fetch_url_allows_validated_public_url():
     mock_validate.assert_called_once_with("https://example.com/article")
     mock_fetch.assert_called_once()
     assert result == {"title": "Public", "content": "Hello"}
+
+
+def test_local_search_service_opt_in_does_not_apply_to_provider_results(monkeypatch):
+    monkeypatch.setenv("SEARCH_SERVICE_ALLOW_UNSAFE_URL", "1")
+    local_service_url = "http://127.0.0.1:8080"
+    wrapper = HarnessWebSearchAPIWrapper(provider="bocha", search_url=local_service_url)
+    assert wrapper._configured_search_url == local_service_url
+
+    with patch.object(WebFetchWebpageAdapter, "fetch_webpage_sync") as mock_fetch:
+        assert wrapper._fetch_url(local_service_url) == {}
+    mock_fetch.assert_not_called()
