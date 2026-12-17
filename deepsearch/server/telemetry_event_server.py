@@ -343,20 +343,20 @@ def _validate_external_http_url(url: str, field_name: str) -> None:
         raise ValueError(f"{field_name} cannot target loopback or local host '{host}'")
     try:
         ip = ipaddress.ip_address(host)
-    except ValueError:
+    except ValueError as invalid_ip:
         try:
             addrinfos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
         except OSError as exc:
             raise ValueError(f"{field_name} hostname '{host}' could not be resolved") from exc
         if not addrinfos:
-            raise ValueError(f"{field_name} hostname '{host}' resolved to no addresses")
+            raise ValueError(f"{field_name} hostname '{host}' resolved to no addresses") from invalid_ip
         for info in addrinfos:
             resolved_host = info[4][0]
             resolved_ip = ipaddress.ip_address(resolved_host.split("%", 1)[0])
             if _is_non_public_ip(resolved_ip):
                 raise ValueError(
                     f"{field_name} hostname '{host}' resolves to non-public IP address '{resolved_ip}'"
-                )
+                ) from invalid_ip
         return
     if _is_non_public_ip(ip):
         raise ValueError(f"{field_name} cannot target non-public IP address '{host}'")
