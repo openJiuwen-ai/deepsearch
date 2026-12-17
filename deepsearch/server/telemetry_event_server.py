@@ -142,11 +142,11 @@ def _validate_milvus_target(milvus: MilvusFieldsIn) -> None:
         bare = host.strip("[]")
         try:
             ip_obj = ipaddress.ip_address(bare)
-        except ValueError:
+        except ValueError as invalid_ip:
             if bare.lower() in {"localhost", "localhost.localdomain"} or bare.lower().endswith(".localhost"):
                 raise ValueError(
                     f"milvus.milvus_host '{host}' is not allowed (loopback/local host)"
-                )
+                ) from invalid_ip
             try:
                 infos = socket.getaddrinfo(bare, int(milvus.milvus_port), type=socket.SOCK_STREAM)
             except OSError as exc:
@@ -159,7 +159,7 @@ def _validate_milvus_target(milvus: MilvusFieldsIn) -> None:
                 if _is_non_public_ip(resolved_ip):
                     raise ValueError(
                         f"milvus.milvus_host '{host}' resolves to a non-public IP address ({resolved_ip})"
-                    )
+                    ) from invalid_ip
         else:
             if _is_non_public_ip(ip_obj):
                 raise ValueError(
@@ -182,14 +182,14 @@ def _validate_milvus_target(milvus: MilvusFieldsIn) -> None:
             if emb_bare.lower() not in allowed_env:
                 try:
                     emb_ip = ipaddress.ip_address(emb_bare)
-                except ValueError:
+                except ValueError as invalid_ip:
                     if (
                         emb_bare.lower() in {"localhost", "localhost.localdomain"}
                         or emb_bare.lower().endswith(".localhost")
                     ):
                         raise ValueError(
                             f"milvus.embedder_base_url host '{emb_host}' is not allowed (loopback/local host)"
-                        )
+                        ) from invalid_ip
                     emb_port = parsed.port or (443 if parsed.scheme == "https" else 80)
                     try:
                         infos = socket.getaddrinfo(emb_bare, emb_port, type=socket.SOCK_STREAM)
@@ -202,7 +202,7 @@ def _validate_milvus_target(milvus: MilvusFieldsIn) -> None:
                         if sockaddr and _is_non_public_ip(ipaddress.ip_address(sockaddr[0])):
                             raise ValueError(
                                 f"milvus.embedder_base_url host '{emb_host}' resolves to a non-public IP"
-                            )
+                            ) from invalid_ip
                 else:
                     if _is_non_public_ip(emb_ip):
                         raise ValueError(
