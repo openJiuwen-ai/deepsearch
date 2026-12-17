@@ -42,9 +42,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import logging
 import os
+import socket
 import sys
 import threading
 import uuid
@@ -52,6 +54,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import PlainTextResponse
@@ -101,6 +105,109 @@ class ServerState:
     cancel_events: dict[str, asyncio.Event] = field(default_factory=dict)
     running_tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     run_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+def _is_non_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    )
+
+
+def _validate_milvus_target(milvus: MilvusFieldsIn) -> None:
+    """Validate caller-supplied Milvus host/port and embedder_base_url against SSRF."""
+    host = (milvus.milvus_host or "").strip()
+    if not host:
+        raise ValueError("milvus.milvus_host must not be empty")
+    if any(ch in host for ch in ("/", "\\", "@", " ", "\t", "\r", "\n", "?")):
+        raise ValueError(f"milvus.milvus_host contains invalid characters: {host!r}")
+    if not (1 <= int(milvus.milvus_port) <= 65535):
+        raise ValueError(f"milvus.milvus_port out of range: {milvus.milvus_port}")
+
+    # Allow the server's own preconfigured default host:port or explicit operator allowlist.
+    allowed_env = {
+        h.strip().lower()
+        for h in os.environ.get("DEEPSEARCH_ALLOWED_MILVUS_HOSTS", "").split(",")
+        if h.strip()
+    }
+    matches_server_default = (
+        host.lower() == (_MIL_CONFIG.milvus_host or "").strip().lower()
+        and int(milvus.milvus_port) == int(_MIL_CONFIG.milvus_port)
+    )
+    if not matches_server_default and host.lower() not in allowed_env:
+        bare = host.strip("[]")
+        try:
+            ip_obj = ipaddress.ip_address(bare)
+        except ValueError as invalid_ip:
+            if bare.lower() in {"localhost", "localhost.localdomain"} or bare.lower().endswith(".localhost"):
+                raise ValueError(
+                    f"milvus.milvus_host '{host}' is not allowed (loopback/local host)"
+                ) from invalid_ip
+            try:
+                infos = socket.getaddrinfo(bare, int(milvus.milvus_port), type=socket.SOCK_STREAM)
+            except OSError as exc:
+                raise ValueError(f"milvus.milvus_host '{host}' could not be resolved") from exc
+            for info in infos:
+                sockaddr = info[4]
+                if not sockaddr:
+                    continue
+                resolved_ip = ipaddress.ip_address(sockaddr[0])
+                if _is_non_public_ip(resolved_ip):
+                    raise ValueError(
+                        f"milvus.milvus_host '{host}' resolves to a non-public IP address ({resolved_ip})"
+                    ) from invalid_ip
+        else:
+            if _is_non_public_ip(ip_obj):
+                raise ValueError(
+                    f"milvus.milvus_host '{host}' is not allowed (private or non-public IP)"
+                )
+
+    embedder_url = (milvus.embedder_base_url or "").strip()
+    if embedder_url:
+        default_embedder = (_MIL_CONFIG.embedder_base_url or "").strip()
+        if embedder_url != default_embedder:
+            parsed = urlparse(embedder_url)
+            if parsed.scheme not in {"http", "https"}:
+                raise ValueError(
+                    f"milvus.embedder_base_url scheme must be http or https: {embedder_url!r}"
+                )
+            emb_host = (parsed.hostname or "").strip()
+            if not emb_host:
+                raise ValueError("milvus.embedder_base_url must include a hostname")
+            emb_bare = emb_host.strip("[]")
+            if emb_bare.lower() not in allowed_env:
+                try:
+                    emb_ip = ipaddress.ip_address(emb_bare)
+                except ValueError as invalid_ip:
+                    if (
+                        emb_bare.lower() in {"localhost", "localhost.localdomain"}
+                        or emb_bare.lower().endswith(".localhost")
+                    ):
+                        raise ValueError(
+                            f"milvus.embedder_base_url host '{emb_host}' is not allowed (loopback/local host)"
+                        ) from invalid_ip
+                    emb_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                    try:
+                        infos = socket.getaddrinfo(emb_bare, emb_port, type=socket.SOCK_STREAM)
+                    except OSError as exc:
+                        raise ValueError(
+                            f"milvus.embedder_base_url host '{emb_host}' could not be resolved"
+                        ) from exc
+                    for info in infos:
+                        sockaddr = info[4]
+                        if sockaddr and _is_non_public_ip(ipaddress.ip_address(sockaddr[0])):
+                            raise ValueError(
+                                f"milvus.embedder_base_url host '{emb_host}' resolves to a non-public IP"
+                            ) from invalid_ip
+                else:
+                    if _is_non_public_ip(emb_ip):
+                        raise ValueError(
+                            f"milvus.embedder_base_url host '{emb_host}' is not allowed (private or non-public IP)"
+                        )
 
 
 # --- Pydantic: create run (search mode) ----------------------------------------------------------
@@ -257,6 +364,7 @@ class CreateSearchRunRequest(BaseModel):
         else:
             if not (self.milvus.embedder_api_key and self.milvus.embedder_base_url):
                 raise ValueError("tool_map=retrieve requires milvus.embedder_api_key and milvus.embedder_base_url")
+            _validate_milvus_target(self.milvus)
         if self.search_workflow_per_question_params:
             # Validate merge target shape (raises if invalid keys/types)
             base = _PQ_CONFIG.model_dump()
