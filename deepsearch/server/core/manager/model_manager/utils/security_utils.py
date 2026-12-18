@@ -102,8 +102,13 @@ class SecurityUtils:
             raise ValueError(f"Failed to store API key: {str(e)}") from e
 
     def decrypt_api_key(self, stored_key: str) -> str | None:
-        """Retrieve API key (current version returns directly without decryption)
-        
+        """Retrieve API key.
+
+        Without a configured master key, encrypt_api_key() stores the key as
+        plaintext, so the stored value is returned unchanged. With a master
+        key, values long enough to be AES-GCM ciphertext are decrypted and
+        shorter ones are treated as plaintext.
+
         Args:
             stored_key: Stored API key
             
@@ -118,6 +123,12 @@ class SecurityUtils:
 
         if not isinstance(stored_key, str):
             raise ValueError("Stored key must be a string")
+
+        if not self.master_key:
+            # Keep encrypt/decrypt symmetric: without a master key nothing was
+            # encrypted, so a long plaintext key must not be mistaken for
+            # ciphertext just because it happens to be valid base64.
+            return stored_key
 
         try:
             data = base64.b64decode(stored_key)
