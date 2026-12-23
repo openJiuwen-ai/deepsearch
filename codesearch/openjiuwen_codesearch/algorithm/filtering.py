@@ -50,14 +50,17 @@ FILTER_TOOL_SCHEMA = {
 def number_snippet_lines(snippet: Snippet) -> str:
     """为 chunk 正文标注源文件行号；头两行 `File:` 头与空行不标注。"""
     lines = snippet.text.split("\n")
-    numbered = []
-    for idx, line in enumerate(lines):
-        if idx < 2 and line.startswith("File:"):
-            numbered.append(line)
-        elif line.strip() == "":
+    if snippet.has_header:
+        numbered = list(lines[:2])
+        body = lines[2:]
+    else:
+        numbered = []
+        body = lines
+    for offset, line in enumerate(body):
+        if line.strip() == "":
             numbered.append(line)
         else:
-            numbered.append(f"{snippet.start_line + max(0, idx - 2)}: {line}")
+            numbered.append(f"{snippet.start_line + offset}: {line}")
     return "\n".join(numbered)
 
 
