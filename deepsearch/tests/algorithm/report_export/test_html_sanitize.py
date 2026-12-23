@@ -118,3 +118,27 @@ def test_html_export_removes_injected_script_from_output(tmp_path) -> None:
     assert "onerror" not in exported
     # 模板自带的 KaTeX 渲染脚本应保留。
     assert "katex.min.js" in exported
+
+
+def test_sanitize_preserves_ambiguous_ampersand_in_attribute_values() -> None:
+    source = (
+        '<a href="https://example.com/?a=1&notify=2&section=3">链接</a>'
+        '<img src="img/a.png?x=1&copy=2" alt="A &reg=1">'
+    )
+    cleaned = sanitize_report_html(source)
+    assert 'href="https://example.com/?a=1&amp;notify=2&amp;section=3"' in cleaned
+    assert 'src="img/a.png?x=1&amp;copy=2"' in cleaned
+    assert 'alt="A &amp;reg=1"' in cleaned
+
+
+def test_sanitize_drops_svg_smil_animation_tags() -> None:
+    source = (
+        '<svg><a><animate attributeName="href" values="javascript:alert(1)"/>'
+        "<text>x</text></a></svg>"
+        '<svg><a><set attributeName="href" to="javascript:alert(2)"/></a></svg>'
+        '<svg><animateTransform attributeName="transform" type="rotate"/></svg>'
+    )
+    cleaned = sanitize_report_html(source)
+    assert "javascript" not in cleaned.lower()
+    assert "animate" not in cleaned.lower()
+    assert "<set" not in cleaned.lower()

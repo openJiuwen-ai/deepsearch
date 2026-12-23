@@ -16,10 +16,12 @@ from html.parser import HTMLParser
 
 
 # 连同内容一起丢弃的标签：这些标签自身可执行脚本或嵌入外部文档。
+# SVG SMIL 动画标签可通过 attributeName/to/values 改写 href 等属性来绕过协议过滤，一并丢弃。
 _DROP_CONTENT_TAGS = frozenset({
     "script", "style", "iframe", "object", "embed", "applet", "noscript",
     "noframes", "template", "form", "frameset", "frame", "button", "select",
     "textarea", "option",
+    "animate", "animatemotion", "animatetransform", "set", "discard",
 })
 # 仅丢弃标签本身（空元素或文档骨架标签），保留其后的正文内容。
 _DROP_VOID_TAGS = frozenset({
@@ -40,6 +42,9 @@ _SCHEME_RE = re.compile(r"^([a-z][a-z0-9+.\-]*):")
 _INVISIBLE_RE = re.compile(r"[\s\x00-\x1f\x7f]+")
 _STYLE_DANGEROUS_TOKENS = ("javascript:", "vbscript:", "expression(", "behavior:")
 _RAW_TAG_NAME_RE = re.compile(r"<\s*(?P<name>[^\s/>]+)")
+# 属性值重序列化时只解码分号终止的字符引用，避免把 `&notify=2` 这类
+# 未分号终止的 legacy 实体误当成 `&not` + `ify=2` 改写 URL。
+_SEMICOLON_ENTITY_RE = re.compile(r"&(#[0-9]+;|#[xX][0-9a-fA-F]+;|[A-Za-z][A-Za-z0-9]*;)")
 _ATTR_RE = re.compile(
     r"""(?P<name>[^\s=/>]+)(?:\s*=\s*(?:"(?P<dq>[^"]*)"|'(?P<sq>[^']*)'|(?P<uq>[^\s"'=<>`]+)))?"""
 )
@@ -274,7 +279,10 @@ class _ReportHtmlSanitizer(HTMLParser):
                 continue
             if lowered == "style" and not _is_safe_style(raw_value):
                 continue
-            parts.append(f' {name}="{html.escape(unescaped_value, quote=True)}"')
+            render_value = _SEMICOLON_ENTITY_RE.sub(
+                lambda m: html.unescape(m.group(0)), raw_value
+            )
+            parts.append(f' {name}="{html.escape(render_value, quote=True)}"')
         return "".join(parts)
 
 
