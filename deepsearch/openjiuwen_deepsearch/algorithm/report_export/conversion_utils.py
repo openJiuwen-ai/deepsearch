@@ -26,7 +26,7 @@ DOCX_IMAGE_SHARPNESS = 1.45
 DOCX_IMAGE_COLOR = 1.08
 SAFE_FILENAME_RE = re.compile(r"[^\w.-]+", re.UNICODE)
 NUMBERED_HEADING_RE = re.compile(
-    r"^(?P<indent>\s{0,3})(?P<number>\d+(?:\.\d+)*)(?:\.\s+|\s+)(?P<title>.+?)\s*$"
+    r"^(?P<indent>\s*)(?P<number>\d+(?:\.\d+)*)(?:\.\s+|\s+)(?P<title>.+?)\s*$"
 )
 LIST_ITEM_RE = re.compile(r"^\s{0,3}(?:[-*+]\s+|\d+\.\s+)")
 INDENTED_LIST_ITEM_RE = re.compile(r"^(?P<indent>[ \t]{4,})(?P<marker>(?:[-*+]\s+|\d+\.\s+).*)$")
@@ -94,7 +94,7 @@ MATH_PLACEHOLDER_RE = re.compile(r"\x00MATH(\d+)\x00")
 CODE_PLACEHOLDER = "\x00CODE{}\x00"
 CODE_PLACEHOLDER_RE = re.compile(r"\x00CODE(\d+)\x00")
 FENCED_CODE_RE = re.compile(
-    r"(?ms)^(?P<indent>[ \t]{0,3})(?P<fence>`{3,}|~{3,})[^\n]*\n.*?\n(?P=indent)(?P=fence)[ \t]*$"
+    r"(?ms)^(?P<indent>[ \t]*)(?P<fence>`{3,}|~{3,})[^\n]*\n.*?\n(?P=indent)(?P=fence)[ \t]*$"
 )
 INLINE_CODE_RE = re.compile(r"`+[^`\n]*`+")
 BLOCK_MATH_RE = re.compile(r"\$\$.+?\$\$", re.DOTALL)
@@ -224,7 +224,7 @@ def add_report_chapter_ids(markdown_text: str) -> str:
         content_line = line.rstrip("\r\n")
         if fence_char:
             closing_fence = re.match(
-                r"^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$", content_line
+                r"^[ \t]*(`{3,}|~{3,})[ \t]*$", content_line
             )
             if closing_fence:
                 marker = closing_fence.group(1)
@@ -234,7 +234,7 @@ def add_report_chapter_ids(markdown_text: str) -> str:
             offset += len(line)
             continue
 
-        opening_fence = re.match(r"^[ \t]{0,3}(`{3,}|~{3,})", content_line)
+        opening_fence = re.match(r"^[ \t]*(`{3,}|~{3,})", content_line)
         if opening_fence:
             marker = opening_fence.group(1)
             fence_char = marker[0]
@@ -397,6 +397,31 @@ def normalize_legacy_font_caption_blocks(text: str) -> str:
     return LEGACY_FONT_CAPTION_LINE_RE.sub(_replace, text)
 
 
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})(.*)$")
+_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})[ \t]*$")
+
+
+def _match_fence_open(line: str) -> tuple[str, int] | None:
+    """Return (fence_char, fence_length) when line opens a fenced code block."""
+    match = _FENCE_OPEN_RE.match(line)
+    if not match:
+        return None
+    marker, info = match.group(1), match.group(2)
+    # CommonMark: backtick fence info strings cannot contain backticks.
+    if marker[0] == "`" and "`" in info:
+        return None
+    return marker[0], len(marker)
+
+
+def _is_fence_close(line: str, fence_char: str, fence_length: int) -> bool:
+    """Return whether line closes the currently open fenced code block."""
+    match = _FENCE_CLOSE_RE.match(line)
+    if not match:
+        return False
+    marker = match.group(1)
+    return marker[0] == fence_char and len(marker) >= fence_length
+
+
 def normalize_list_boundaries(text: str) -> str:
     """Insert a blank line before list items when the source omits one.
 
@@ -406,7 +431,7 @@ def normalize_list_boundaries(text: str) -> str:
     Returns:
         str: 修正列表边界后的 Markdown 文本。
     """
-    block_prefixes = ("#", ">", "|", "```", "<div", "<ul", "<ol", "<li")
+    block_prefixes = ("#", ">", "|", "```", "~~~", "<div", "<ul", "<ol", "<li")
 
     def _needs_blank_line_before_list(current_line: str, previous_line: str) -> bool:
         previous = previous_line.strip()
@@ -420,8 +445,23 @@ def normalize_list_boundaries(text: str) -> str:
 
     lines = text.split("\n")
     normalized: list[str] = []
+    fence_char = ""
+    fence_length = 0
 
     for line in lines:
+        if fence_char:
+            normalized.append(line)
+            if _is_fence_close(line, fence_char, fence_length):
+                fence_char = ""
+                fence_length = 0
+            continue
+
+        fence = _match_fence_open(line)
+        if fence is not None:
+            fence_char, fence_length = fence
+            normalized.append(line)
+            continue
+
         previous_line = normalized[-1] if normalized else ""
 
         if _needs_blank_line_before_list(line, previous_line):
@@ -459,17 +499,25 @@ def normalize_table_boundaries(text: str) -> str:
 
     lines = text.split("\n")
     normalized: list[str] = []
-    in_fenced_code = False
+    fence_char = ""
+    fence_length = 0
 
     for index, line in enumerate(lines):
-        if line.lstrip().startswith("```"):
-            in_fenced_code = not in_fenced_code
+        if fence_char:
+            normalized.append(line)
+            if _is_fence_close(line, fence_char, fence_length):
+                fence_char = ""
+                fence_length = 0
+            continue
+
+        fence = _match_fence_open(line)
+        if fence is not None:
+            fence_char, fence_length = fence
             normalized.append(line)
             continue
 
         is_table_start = (
-            not in_fenced_code
-            and index + 1 < len(lines)
+            index + 1 < len(lines)
             and _is_table_row(line)
             and _is_table_delimiter(lines[index + 1])
         )
@@ -492,7 +540,8 @@ def normalize_orphan_indented_list_items(text: str) -> str:
     """
     lines = text.split("\n")
     normalized: list[str] = []
-    in_fenced_code = False
+    fence_char = ""
+    fence_length = 0
     orphan_list_indent: int | None = None
 
     def _previous_nonempty_line() -> str:
@@ -509,14 +558,23 @@ def normalize_orphan_indented_list_items(text: str) -> str:
         return _indent_width(indent)
 
     for line in lines:
-        if line.lstrip().startswith("```"):
-            in_fenced_code = not in_fenced_code
+        if fence_char:
+            normalized.append(line)
+            if _is_fence_close(line, fence_char, fence_length):
+                fence_char = ""
+                fence_length = 0
+            orphan_list_indent = None
+            continue
+
+        fence = _match_fence_open(line)
+        if fence is not None:
+            fence_char, fence_length = fence
             normalized.append(line)
             orphan_list_indent = None
             continue
 
         match = INDENTED_LIST_ITEM_RE.match(line)
-        if match and not in_fenced_code:
+        if match:
             indent_width = _indent_width(match.group("indent"))
             if orphan_list_indent == indent_width:
                 normalized.append(match.group("marker"))
