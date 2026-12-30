@@ -1,12 +1,23 @@
 import json
-from unittest.mock import Mock, AsyncMock, patch
+from copy import deepcopy
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
-from openjiuwen_deepsearch.algorithm.prompts.message_builder import build_prompt_messages
-from openjiuwen_deepsearch.algorithm.query_understanding.planner import Planner, PlannerResult, create_plan_tool
+from openjiuwen_deepsearch.algorithm.prompts.message_builder import (
+    build_prompt_messages,
+)
+from openjiuwen_deepsearch.algorithm.query_understanding.planner import (
+    Planner,
+    PlannerConfig,
+    PlannerResult,
+    create_plan_tool,
+)
 from openjiuwen_deepsearch.common.status_code import StatusCode, format_exception_info
-from openjiuwen_deepsearch.framework.openjiuwen.agent.search_context import Plan, StepType
+from openjiuwen_deepsearch.framework.openjiuwen.agent.search_context import (
+    Plan,
+    StepType,
+)
 
 
 async def _make_async_iter(chunks: list):
@@ -355,9 +366,6 @@ def test_planner_prompts_require_step_objects_with_valid_example(prompt_name):
     ([{"type": "info_collecting", "title": "A", "description": "A"}] * 2, "PLAN_STEPS_TOO_MANY"),
 ])
 async def test_planner_retries_format_errors_with_controlled_feedback(prompt_name, bad_steps, expected_code):
-    from copy import deepcopy
-    from openjiuwen_deepsearch.algorithm.query_understanding.planner import PlannerConfig
-
     planner = Planner(PlannerConfig(llm=Mock(), prompt=prompt_name, max_retry_num=2))
     bad = deepcopy(functioncall_response)
     bad["tool_calls"][0]["args"]["steps"] = bad_steps
@@ -379,10 +387,89 @@ async def test_planner_retries_format_errors_with_controlled_feedback(prompt_nam
     assert "array containing strings" in feedback["content"]
 
 
+@pytest.fixture
+def completed_plan_response():
+    response = deepcopy(functioncall_response)
+    response["tool_calls"][0]["args"].update(
+        is_research_completed=True, steps=[], use_material_ids=[], thought="UNTRUSTED_MODEL_TEXT",
+    )
+    return response
+
+
+@pytest.fixture
+def completion_planner(completed_plan_response):
+    with patch(
+        "openjiuwen_deepsearch.algorithm.query_understanding.planner.ainvoke_llm_with_stats",
+        new_callable=AsyncMock, return_value=completed_plan_response,
+    ) as invoke:
+        yield Planner(PlannerConfig(llm=Mock(), max_retry_num=2)), invoke
+
+
+@pytest.mark.asyncio
+async def test_planner_retries_premature_completion(completion_planner, completed_plan_response):
+    planner, invoke = completion_planner
+    invoke.side_effect = [completed_plan_response, functioncall_response]
+    result = await planner.generate_plan({**test_data, "collected_doc_num": 0})
+
+    assert invoke.await_count == 2
+    feedback = invoke.await_args.kwargs["messages"][-1]["content"]
+    assert "PLAN_NO_EVIDENCE" in feedback
+    assert "UNTRUSTED_MODEL_TEXT" not in feedback
+    assert result.plan_success
+    assert result.plan == plan_response
+    assert result.response_messages == [functioncall_response, functioncall_result]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [
+    {"collected_doc_num": 0},
+    {"collected_doc_num": 1, "has_writing_evidence": False},
+    {"collected_doc_num": 0, "use_material_ids": ["M1"], "evidence_material_ids": []},
+    {"collected_doc_num": 0, "use_material_ids": ["M1", "M2"], "evidence_material_ids": ["M2"]},
+])
+async def test_planner_rejects_unsupported_completion(completion_planner, completed_plan_response, state):
+    planner, invoke = completion_planner
+    completed_plan_response["tool_calls"][0]["args"]["use_material_ids"] = ["M1"]
+    result = await planner.generate_plan({**test_data, **state})
+
+    assert invoke.await_count == 2
+    assert not result.plan_success and result.plan is None
+    assert result.response_messages == []
+    assert f"[{StatusCode.PLANNER_GENERATE_ERROR.code}]" in result.error_msg
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("state", [
+    {"collected_doc_num": 1},
+    {"collected_doc_num": 0, "has_writing_evidence": True},
+    {
+        "collected_doc_num": 0,
+        "use_material_ids": ["M1"],
+        "bound_material_ids": ["M1"],
+        "evidence_material_ids": ["M1"],
+    },
+])
+async def test_planner_accepts_completion_with_usable_evidence(completion_planner, state):
+    planner, invoke = completion_planner
+    result = await planner.generate_plan({**test_data, **state})
+
+    assert invoke.await_count == 1
+    assert result.plan_success and result.plan.is_research_completed
+    assert result.plan.use_material_ids == state.get("bound_material_ids", [])
+
+
+@pytest.mark.asyncio
+async def test_dependency_planner_can_finish_before_section_writing(completion_planner):
+    planner, invoke = completion_planner
+    planner.config.prompt = "dep_driving_planner"
+    result = await planner.generate_plan({**test_data, "collected_doc_num": 0})
+
+    assert result.plan_success and result.plan.is_research_completed
+    assert invoke.await_count == 1
+
+
 @pytest.mark.asyncio
 async def test_planner_transport_retry_preserves_request_without_raw_exception():
-    from openjiuwen_deepsearch.algorithm.query_understanding.planner import PlannerConfig
-
     planner = Planner(PlannerConfig(llm=Mock(), max_retry_num=2))
     with patch(
         "openjiuwen_deepsearch.algorithm.query_understanding.planner.ainvoke_llm_with_stats",
@@ -399,9 +486,6 @@ async def test_planner_transport_retry_preserves_request_without_raw_exception()
 @pytest.mark.parametrize("prompt_name", ["planner", "dep_driving_planner"])
 @pytest.mark.parametrize("second_failure", ["format", "timeout"])
 async def test_planner_repeated_failure_feedback_and_request_reuse(prompt_name, second_failure):
-    from copy import deepcopy
-    from openjiuwen_deepsearch.algorithm.query_understanding.planner import PlannerConfig
-
     planner = Planner(PlannerConfig(llm=Mock(), prompt=prompt_name, max_retry_num=3))
     invalid_array = deepcopy(functioncall_response)
     invalid_array["tool_calls"][0]["args"]["steps"] = "UNTRUSTED_MODEL_TEXT"

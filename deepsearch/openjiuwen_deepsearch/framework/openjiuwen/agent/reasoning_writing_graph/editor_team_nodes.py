@@ -76,6 +76,15 @@ def _collect_doc_infos(history_plans) -> list:
     return deduplicate_doc_infos(doc_infos)
 
 
+def _plan_material_ids(plans) -> list[str]:
+    ids = []
+    for plan in plans:
+        plan_ids = plan.get("use_material_ids") if isinstance(plan, dict) else getattr(plan, "use_material_ids", None)
+        if isinstance(plan_ids, list):
+            ids.extend(mid for mid in plan_ids if isinstance(mid, str) and mid)
+    return ids
+
+
 def _collect_step_summaries(history_plans) -> list:
     """Collect step-level summaries (description, step_result, evaluation) from history_plans.
 
@@ -318,8 +327,12 @@ class BasePlanReasoningNode(BaseNode):
                 and current_input.get("material_coverage_sufficient")
             )
         if should_skip_web:
-            planner_result.plan.is_research_completed = True
-            planner_result.plan.steps = []
+            plan = planner_result.plan
+            plan.is_research_completed = True
+            plan.steps = []
+            # 覆盖判定依赖全部绑定素材，跳过检索时写作也需要这些证据。
+            bound_ids = current_input.get("bound_material_ids") or []
+            plan.use_material_ids = list(dict.fromkeys([*plan.use_material_ids, *bound_ids]))
 
         # 手动流式输出plan结果
         if planner_result.plan_success:
@@ -389,6 +402,23 @@ class ResearchPlanReasoningNode(BasePlanReasoningNode):
         current_inputs = super()._pre_handle(inputs, session, context)
         section_idx = session.get_global_state("section_context.section_idx") or 0
         current_inputs["section_idx"] = section_idx
+        # 完成计划不会进入采集节点，历史证据和本轮可引用的素材需分别校验。
+        background = session.get_global_state("section_context.sub_report_background_knowledge") or []
+        has_evidence = bool(current_inputs["collected_doc_num"]) or Reporter.has_usable_background_knowledge(background)
+        if not has_evidence and current_inputs.get("has_materials"):
+            analysis = session.get_global_state("section_context.material_analysis")
+            evidence_ids = [
+                item["material_id"] for item in build_material_evidence_items(analysis) if item["material_id"]
+            ]
+            current_inputs["evidence_material_ids"] = evidence_ids
+            # 素材优先模式还会在规划后跳过检索，确保绑定的素材均有可用正文。
+            if current_inputs["material_coverage_sufficient"]:
+                current_inputs["material_coverage_sufficient"] = all(
+                    mid in evidence_ids for mid in current_inputs["bound_material_ids"]
+                )
+            history_ids = _plan_material_ids(session.get_global_state("section_context.history_plans") or [])
+            has_evidence = any(mid in evidence_ids for mid in history_ids)
+        current_inputs["has_writing_evidence"] = has_evidence
         self.log_prefix = f"section_idx: {section_idx} | [{self.__class__.__name__}] "
         return current_inputs
 
@@ -468,14 +498,10 @@ class SubReporterNode(BaseNode):
         rtp = session.get_global_state("section_context.report_type_policy") or {}
         research_intent = session.get_global_state("section_context.research_intent") or {}
         section_local_contract = session.get_global_state("section_context.section_local_contract") or {}
-        # 收集规划阶段声明引用的素材 ID（去重），供写作证据合并
-        use_material_ids: list = []
-        for plan in session.get_global_state("section_context.history_plans") or []:
-            plan_ids = (
-                plan.use_material_ids if hasattr(plan, "use_material_ids")
-                else (plan.get("use_material_ids") or [] if isinstance(plan, dict) else [])
-            ) or []
-            use_material_ids.extend(plan_ids)
+        # 直接进入写作的完成计划尚未追加到 history_plans，保留其声明的素材。
+        history = session.get_global_state("section_context.history_plans") or []
+        current_plan = session.get_global_state("section_context.current_plan")
+        use_material_ids = _plan_material_ids([*history, current_plan])
         if not use_material_ids:
             use_material_ids.extend(
                 binding.get("material_id")
