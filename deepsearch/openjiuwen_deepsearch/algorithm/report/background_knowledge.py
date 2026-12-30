@@ -11,6 +11,11 @@ logger = logging.getLogger(__name__)
 class BackgroundKnowledgeMixin:
     """Mixin for background knowledge processing."""
 
+    @classmethod
+    def has_usable_background_knowledge(cls, background_knowledge: list) -> bool:
+        """Return whether the writer can use any prior section summary."""
+        return bool(cls._get_background_knowledge_contents(background_knowledge))
+
     @staticmethod
     def _get_background_knowledge_contents(background_knowledge: list) -> list[dict[str, str]]:
         """Extract usable text snippets from dependency-writing background knowledge."""

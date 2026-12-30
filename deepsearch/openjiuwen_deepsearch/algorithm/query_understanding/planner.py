@@ -313,6 +313,8 @@ class Planner:
                     bound_ids = current_inputs.get("bound_material_ids") or []
                     if bound_ids and not plan.use_material_ids:
                         plan.use_material_ids = list(bound_ids)
+                    if self.config.prompt == "planner" and plan.is_research_completed:
+                        _validate_completion(plan, current_inputs)
                     # 规划成功
                     planner_result.plan_success = True
                     planner_result.plan = plan
@@ -370,6 +372,27 @@ class Planner:
                 planner_result.error_msg = msg
 
         return planner_result
+
+
+def _validate_completion(plan: Plan, current_inputs: dict) -> None:
+    """普通规划完成后直接进入写作，不能只凭模型的完成标记跳过采集。"""
+    # 独立调用 Planner 时可能没有提供章节状态。
+    has_evidence = current_inputs.get("has_writing_evidence")
+    if has_evidence is None:
+        doc_count = current_inputs.get("collected_doc_num")
+        if doc_count is None:
+            return
+        has_evidence = doc_count > 0
+    if has_evidence:
+        return
+    usable_ids = current_inputs.get("evidence_material_ids") or []
+    if any(mid in usable_ids for mid in plan.use_material_ids):
+        return
+    raise _PlanFormatError(
+        "Research marked as completed without evidence for the section.",
+        "PLAN_NO_EVIDENCE: No usable evidence is available for this section. "
+        "Set is_research_completed to false and provide at least one info_collecting step.",
+    )
 
 
 def check_tool_call(tool_dict: dict[str, LocalFunction], tool_calls: list):

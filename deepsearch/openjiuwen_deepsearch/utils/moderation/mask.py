@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 MASK_CHAR = "*"
 URL_PLACEHOLDER = "[URL_REDACTED]"
 _HAN = re.compile(r"[\u3400-\u9fff]")
+_PLAIN_TERM = re.compile(r"[A-Za-z0-9_ \u3400-\u9fff]+")
 _DOMAIN_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 _SCHEME_CHARS = frozenset(string.ascii_letters + string.digits + "+.-")
 _ADDRESS = re.compile(
@@ -114,8 +115,12 @@ def _compiled_matchers(terms: frozenset[str]) -> tuple[TextMatcher, frozenset[st
     matcher = TextMatcher()
     text_terms = 0
     skipped = 0
-    for term in sorted((t for t in terms if t), key=lambda t: (-len(t), t)):
-        domain = _address_domain(term)
+    # The trie selects the longest match independently of insertion order.
+    for term in terms:
+        if not term:
+            continue
+        # Plain words cannot contain a domain separator, even after IDNA normalization.
+        domain = "" if _PLAIN_TERM.fullmatch(term) else _address_domain(term)
         if domain:
             parsed = _parse_address(term)
             has_extra_components = any((parsed.query, parsed.fragment, parsed.username))

@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import suppress
 from copy import deepcopy
+import gc
 import json
 import threading
 from types import SimpleNamespace
@@ -54,6 +55,10 @@ async def test_full_batch_heartbeat(model, warm, enabled, unbroken, record_prope
              "original_content": body} for index in range(5)]
     original = deepcopy(docs)
     reporter = SimpleNamespace(_llm={"model": model, "model_name": "test", "moderation_mask_retry": enabled})
+    # Start each sample at the same GC boundary. A full collection inherited
+    # from earlier tests can pause all threads during cold trie construction.
+    # Keep automatic GC enabled throughout the measured batch.
+    gc.collect()
     loop = asyncio.get_running_loop()
     beats = [loop.time()]
 
