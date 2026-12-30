@@ -238,6 +238,13 @@ def test_comma_separated_urls_do_not_swallow_next_address():
     )
 
 
+@pytest.mark.parametrize("separator", [".", "。", "．", "｡"])
+def test_mixed_lexicon_preserves_domain_separators_and_longest_match(separator):
+    terms = frozenset({"研究", "研究报告", "test word", f"例子{separator}测试"})
+    text = "研究报告 TEST WORD https://例子.测试/a"
+    assert moderation_mask.mask_text(text, terms)[0] == "**** ********* [URL_REDACTED]"
+
+
 def test_idna_domains_are_normalized():
     text = "https://例子.测试/a"
     assert moderation_mask.mask_text(text, frozenset({"xn--fsqu00a.xn--0zwm56d"})) == (

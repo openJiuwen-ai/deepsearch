@@ -38,8 +38,13 @@ def decode_lexicon(data: bytes, expected_sha256: str) -> frozenset[str]:
     if len(payload) > MAX_PAYLOAD_BYTES:
         raise ValueError("Lexicon exceeds payload limit")
     lines = payload.decode("utf-8").splitlines()
-    if not lines or lines != sorted(set(lines)) or any(
-        len(term) < 2 or term != term.strip() or term.startswith("#") for term in lines
-    ):
+    if not lines:
         raise ValueError("Invalid lexicon entries")
+    # Strict ordering also rules out duplicates without rebuilding and sorting a set.
+    previous = ""
+    for term in lines:
+        invalid_format = len(term) < 2 or term != term.strip() or term.startswith("#")
+        if term <= previous or invalid_format:
+            raise ValueError("Invalid lexicon entries")
+        previous = term
     return frozenset(lines)
