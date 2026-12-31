@@ -21,6 +21,15 @@ def test_numbering_skips_header_and_blank_lines():
     assert lines[4] == "102:     pass"
 
 
+def test_numbering_without_header_uses_body_offsets():
+    s = make_snippet(4, "a.py", 100, ["def g():", "", "    pass"], with_header=False)
+    assert number_snippet_lines(s).split("\n") == [
+        "100: def g():",
+        "",
+        "102:     pass",
+    ]
+
+
 def test_filter_snippet_parses_selections_and_usage():
     llm = FakeLLM(
         responses=[
