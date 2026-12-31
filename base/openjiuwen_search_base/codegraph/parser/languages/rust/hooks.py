@@ -2,10 +2,10 @@
 
 import re
 from functools import cached_property
-from pathlib import Path
 
 from ...custom_types import ModuleInfo
 from .. import LanguageHooks
+from .._common import module_path, posix_rel
 
 _GENERIC_RE = re.compile(r"^([\w:]+)\s*<")
 _LIFETIME_RE = re.compile(r"'\w+\s*")
@@ -289,6 +289,7 @@ class RustHooks(LanguageHooks):
     ) -> list[ModuleInfo]:
         if not ({"mod.rs", "lib.rs", "main.rs"} & file_names):
             return []
+        folder_rel = posix_rel(folder_rel)
         name = folder_rel.replace("/", "::") if folder_rel else "crate"
-        path = str(Path(root) / folder_rel) if folder_rel else root
+        path = module_path(root, folder_rel)
         return [ModuleInfo(name=name, language="rust", path=path)]
