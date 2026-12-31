@@ -1,5 +1,11 @@
 # -*- coding: UTF-8 -*-
 # Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
+from types import SimpleNamespace
+
+import pytest
+
+from openjiuwen_search_base.llm.client import normalize_tool_calls
+
 from openjiuwen_codesearch.algorithm.search_tools import build_default_registry
 from openjiuwen_codesearch.algorithm.search_tools import (
     expand_context,
@@ -102,10 +108,52 @@ def test_expand_context_no_match():
 
 def test_delete_and_submit():
     s = make_snippet(1, "a.py", 1, ["x"])
-    ctx = _ctx([s])
+    other = make_snippet(3, "b.py", 1, ["y"])
+    ctx = _ctx([s, other])
     ctx.working_memory.add_ranges(s, [(1, 1)])
+    ctx.working_memory.add_ranges(other, [(1, 1)])
     outcome = run(memory_tools.execute_delete(ctx, {"snippet_ids": [1, 9], "reasoning": "noise"}))
     assert "deleted 1 snippets" in outcome.message and "noise" in outcome.message
 
     outcome = run(memory_tools.execute_submit(ctx, {"snippet_ids": [3, 1, "bad"]}))
-    assert outcome.submitted_ids == [3, 1]
+    assert outcome.submitted_ids == [3]
+
+
+def test_memory_tools_preserve_exact_large_snippet_ids():
+    first_id = 2**53
+    second_id = first_id + 1
+    first = make_snippet(first_id, "a.py", 1, ["x"])
+    second = make_snippet(second_id, "b.py", 1, ["y"])
+    ctx = _ctx([first, second])
+    ctx.working_memory.add_ranges(first, [(1, 1)])
+    ctx.working_memory.add_ranges(second, [(1, 1)])
+
+    # A binary64 round trip converts the second ID to the valid first ID.
+    rounded_id = int(float(second_id))
+    assert rounded_id == first_id
+    invalid_args = {"snippet_ids": [rounded_id, str(second_id + 1)]}
+    rejected = run(memory_tools.execute_submit(ctx, invalid_args))
+    assert rejected.submitted_ids is None and rejected.message
+    run(memory_tools.execute_delete(ctx, invalid_args))
+    assert ctx.working_memory.saved_ids() == [first_id, second_id]
+
+    provider_call = SimpleNamespace(name="submit_final_snippets", arguments=f'{{"snippet_ids": ["{second_id}"]}}')
+    exact_args = normalize_tool_calls([provider_call])[0].arguments
+    accepted = run(memory_tools.execute_submit(ctx, exact_args))
+    assert accepted.submitted_ids == [second_id]
+    assert ctx.memory.saved_ids() == [second_id]
+    run(memory_tools.execute_delete(ctx, exact_args))
+    assert ctx.working_memory.saved_ids() == [first_id]
+
+    for schema in (memory_tools.DELETE_SCHEMA, memory_tools.SUBMIT_SCHEMA):
+        snippet_ids = schema["function"]["parameters"]["properties"]["snippet_ids"]
+        assert snippet_ids["items"]["type"] == "string"
+
+
+@pytest.mark.parametrize("args", [{}, {"snippet_ids": None}, {"snippet_ids": ""}, {"snippet_ids": False}])
+def test_memory_tools_reject_missing_or_nonlist_ids(args):
+    outcome = run(memory_tools.execute_submit(_ctx([]), args))
+    assert outcome.submitted_ids is None
+    assert "list of decimal strings" in outcome.message
+    deleted = run(memory_tools.execute_delete(_ctx([]), args))
+    assert "list of decimal strings" in deleted.message
