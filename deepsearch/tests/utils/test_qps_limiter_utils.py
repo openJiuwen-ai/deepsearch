@@ -5,6 +5,7 @@ import asyncio
 import time
 
 import pytest
+from aiolimiter import AsyncLimiter
 
 from openjiuwen_deepsearch.common.exception import CustomRuntimeException
 from openjiuwen_deepsearch.common.status_code import StatusCode
@@ -40,6 +41,34 @@ class TestQPSRateLimiter:
 
         expected_min_time = (num_requests - max_qps) / max_qps
         assert elapsed >= expected_min_time * 0.5
+
+    @pytest.mark.asyncio
+    async def test_acquire_uses_updated_limit(self, monkeypatch):
+        """使用真实限流器确认动态 QPS 切换和相同值复用。"""
+        limiter = QPSRateLimiter()
+        acquired = []
+        original_acquire = AsyncLimiter.acquire
+
+        async def record_acquire(bucket, amount=1):
+            """记录实际使用的限流器后继续获取许可。"""
+            acquired.append(bucket)
+            await original_acquire(bucket, amount)
+
+        monkeypatch.setattr(AsyncLimiter, "acquire", record_acquire)
+
+        for qps in (10, 10.0, 1, 0.5, 0, 0.5):
+            limiter.set_max_qps(qps)
+            await limiter.acquire()
+
+        assert [(bucket.max_rate, bucket.time_period) for bucket in acquired] == [
+            (10.0, 1.0),
+            (10.0, 1.0),
+            (1.0, 1.0),
+            (1.0, 2.0),
+            (1.0, 2.0),
+        ]
+        assert acquired[0] is acquired[1]
+        assert acquired[3] is not acquired[4]
 
     @pytest.mark.asyncio
     async def test_calculate_timeout(self):
