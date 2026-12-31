@@ -28,7 +28,7 @@ async def _run(args: argparse.Namespace) -> int:
     if args.milvus_port:
         config.milvus.port = args.milvus_port
     config.agent.engine = args.engine
-    if getattr(args, "index_dir", None):
+    if args.index_dir is not None:
         config.retropus.index_dir = args.index_dir
 
     if args.command == "index":
@@ -131,8 +131,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--index-dir",
-        default="",
-        help="Retropus on-disk index root (overrides RETROPUS_INDEX_DIR)",
+        default=None,
+        help="Retropus on-disk index root (overrides RETROPUS_INDEX_DIR; empty disables caching)",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 

@@ -145,3 +145,10 @@ def test_config_reads_retropus_index_dir_env(monkeypatch, tmp_path):
 
     cfg = RetropusSearchAgentConfig.from_env()
     assert cfg.index_dir == str(tmp_path / "idx")
+
+
+def test_empty_retropus_index_dir_is_preserved(monkeypatch, tmp_path):
+    _isolate_env(monkeypatch, tmp_path, contents='RETROPUS_INDEX_DIR=""\n')
+    monkeypatch.setenv("RETROPUS_INDEX_DIR", str(tmp_path / "idx"))
+    config = CodeSearchConfig.from_env()
+    assert config.retropus.index_dir == ""
