@@ -538,7 +538,7 @@ def build_section_material_coverage(
         declared_claims = str(binding.get("claims_to_use") or "").strip()
         inferred_claims = [claim.claim for claim in (relevance.supported_claims if relevance else []) if claim.claim]
         gaps = list(relevance.research_gaps if relevance else [])
-        usable = bool(item and item.summary and item.summary_kind != "none")
+        usable = bool(item and item.summary.strip() and item.summary_kind != "none")
         has_claims = bool(declared_claims or inferred_claims)
         relevance_is_sufficient = bool(
             relevance and relevance.relevance in ("direct", "partial")
