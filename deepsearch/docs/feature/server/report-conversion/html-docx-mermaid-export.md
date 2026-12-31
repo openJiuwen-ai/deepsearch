@@ -27,6 +27,7 @@
 - VLM PNG 在两种 HTML 内联为 Data URI，仍保留在 ZIP 的 `charts/`；DOCX 读取 bundle 内图片。
 - 图表无法解析、渲染或加载 `chart_generation/fonts/kt_font.ttf` 时，只有该图保留 Mermaid 源码块。
 - Mermaid fence 以 /run 图文并茂流程输出为契约：仅第 0 列、小写、独立 mermaid 代码块进入静态渲染。
+- 列表/表格边界补空行与孤儿缩进列表项去缩进只在围栏代码块之外生效：```` ``` ```` 与 `~~~` 围栏内的代码原样保留，围栏按 CommonMark 规则配对（闭合围栏需同字符且长度不短于开启围栏）。
 
 ## 关键代码路径
 
