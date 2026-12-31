@@ -25,6 +25,7 @@
 - HTML 输出文本转义的内联 SVG；DOCX 使用 Pillow 在内存中生成 PNG 并通过 `BytesIO` 插入。
 - `xychart` 的工程量级缩放和 `showDataLabel`、饼图名称和值、时间轴说明在两个后端保持语义一致。
 - VLM PNG 在两种 HTML 内联为 Data URI，仍保留在 ZIP 的 `charts/`；DOCX 读取 bundle 内图片。
+- 共享 HTML fragment 在 `postprocess_html` 阶段先经 `html_sanitize.sanitize_report_html` 清理：移除 `<script>`/`<iframe>`/`<style>` 等可执行或嵌入内容的标签及其中内容，去掉 `on*` 内联事件属性，并过滤 `javascript:`/`vbscript:`/非图片 `data:` 等危险协议（`img` 的 `data:image/` 除外）；报告自身的居中容器、引用角标、表格、公式、Mermaid SVG 与 Data URI 图片保持不变。
 - 图表无法解析、渲染或加载 `chart_generation/fonts/kt_font.ttf` 时，只有该图保留 Mermaid 源码块。
 - Mermaid fence 以 /run 图文并茂流程输出为契约：仅第 0 列、小写、独立 mermaid 代码块进入静态渲染。
 
@@ -37,6 +38,7 @@
 - `openjiuwen_deepsearch/algorithm/report_export/html_export.py`
 - `openjiuwen_deepsearch/algorithm/report_export/docx_export.py`
 - `openjiuwen_deepsearch/algorithm/report_export/word_utils.py`
+- `openjiuwen_deepsearch/algorithm/report_export/html_sanitize.py`
 
 ## 核心流程
 
@@ -68,6 +70,7 @@
 
 - Mermaid 渲染失败时会保存失败源代码到 debug 路径，具体行为由渲染工具控制。
 - 不安全或无法解析的本地图片不会越权读取。
+- 报告正文来自不可信网页证据，原始 HTML 与 Markdown 链接中的脚本、事件属性、危险协议统一在 `sanitize_report_html` 中清理；HTML 模板自身追加的 KaTeX 脚本不经过该清理。
 - 数学公式保护只描述当前启发式行为，新增公式语法时需要覆盖 HTML 和 DOCX 两条路径；二者共享 `conversion_utils` 中的扫描与判别函数，改动任一侧必须同时验证另一侧。
 - `word_utils._iter_math_spans`（DOCX）与 `conversion_utils._protect_inline_math_spans`（HTML）均复用 `conversion_utils` 中的 `_is_currency_start` / `_is_escaped` / `_is_double_dollar` / `_find_inline_math_end` / `_is_likely_inline_math`，两侧必须得到一致的公式段切分结果。
 - LaTeX → OMML 转换（`latex2mathml` → `mathml2omml`）失败时，段落内和超链接内均回退为保留原始文本（`$...$`）并发出 `logger.warning` 记录前 200 字符与异常信息，不抛出中断导出。
@@ -83,4 +86,5 @@
 
 - `uv run pytest tests/algorithm/report_export/test_mermaid_renderer.py`
 - `uv run pytest tests/algorithm/report_export/test_report_export_service.py`
+- `uv run pytest tests/algorithm/report_export/test_html_sanitize.py`
 - `uv run pytest tests/server/report_manager/test_report_processor.py`

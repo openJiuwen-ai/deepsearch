@@ -14,6 +14,7 @@ from pathlib import Path
 
 import markdown
 
+from openjiuwen_deepsearch.algorithm.report_export.html_sanitize import sanitize_report_html
 from openjiuwen_deepsearch.algorithm.source_trace.add_source import SOURCE_TRACE_ID_COMMENT_RE
 
 logger = logging.getLogger(__name__)
@@ -712,6 +713,9 @@ def postprocess_html(html_text: str) -> str:
     def _wrap_citation(match: re.Match[str]) -> str:
         return f'<sup class="citation">{match.group(1)}</sup>'
 
+    # Report content comes from LLM output over untrusted web evidence, so raw
+    # HTML and dangerous URLs must be stripped before the fragment is exported.
+    html_text = sanitize_report_html(html_text)
     html_text = _fix_double_escaped_entities(html_text)
     html_text = EXTERNAL_LINK_RE.sub(_replace, html_text)
     html_text = CITATION_ANCHOR_RE.sub(_wrap_citation, html_text)
