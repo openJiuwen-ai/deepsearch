@@ -25,9 +25,17 @@ DOCX_IMAGE_CONTRAST = 1.28
 DOCX_IMAGE_SHARPNESS = 1.45
 DOCX_IMAGE_COLOR = 1.08
 SAFE_FILENAME_RE = re.compile(r"[^\w.-]+", re.UNICODE)
+# 编号标题最多允许 3 个空格缩进；\s 会把 tab 当缩进吃掉，导致「空格 + tab」
+# 这类已到第 4 列的缩进代码块被误提升为标题，因此这里只认空格。
 NUMBERED_HEADING_RE = re.compile(
-    r"^(?P<indent>\s{0,3})(?P<number>\d+(?:\.\d+)*)(?:\.\s+|\s+)(?P<title>.+?)\s*$"
+    r"^(?P<indent> {0,3})(?P<number>\d+(?:\.\d+)*)(?:\.\s+|\s+)(?P<title>.+?)\s*$"
 )
+# Markdown 代码围栏：``` 与 ~~~ 等价，允许最多 3 个空格缩进；
+# 闭合围栏的字符须与开启围栏一致且长度不短于开启围栏（CommonMark）。
+CODE_FENCE_OPEN_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})")
+CODE_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(?P<fence>`{3,}|~{3,})[ \t]*$")
+# ATX 标题最多允许 3 个空格缩进；4 个空格或 tab 开头的是缩进代码块，不是标题。
+ATX_HEADING_RE = re.compile(r"^ {0,3}(?P<hashes>#{1,6})[ \t]*(?P<title>.+?)[ \t]*$")
 LIST_ITEM_RE = re.compile(r"^\s{0,3}(?:[-*+]\s+|\d+\.\s+)")
 INDENTED_LIST_ITEM_RE = re.compile(r"^(?P<indent>[ \t]{4,})(?P<marker>(?:[-*+]\s+|\d+\.\s+).*)$")
 LIST_ITEM_WITH_INDENT_RE = re.compile(
@@ -1079,27 +1087,47 @@ def normalize_headings(content: str) -> str:
     content = normalize_whitespace(content)
     lines = content.split("\n")
     out: list[str] = []
-    in_code_block = False
+    fence = ""
 
     for index, raw_line in enumerate(lines):
         line = raw_line.rstrip()
-        stripped = line.strip()
 
-        if stripped.startswith("```"):
-            in_code_block = not in_code_block
+        # ``` 与 ~~~ 围栏等价，围栏内不做任何标题归一化。
+        if fence:
+            out.append(line)
+            closing = CODE_FENCE_CLOSE_RE.match(line)
+            if (
+                closing
+                and closing.group("fence")[0] == fence[0]
+                and len(closing.group("fence")) >= len(fence)
+            ):
+                fence = ""
+            continue
+
+        # 行首 tab 或 4 个空格属于缩进代码块（CommonMark），既不是标题也不是
+        # 围栏。编号标题正则的 \s{0,3} 会吃掉 tab，若不在两个标题分支之前拦住，
+        # "\t1.0 …" 仍会被提升成标题并拆散代码块。
+        if line.startswith("\t") or line.startswith("    "):
             out.append(line)
             continue
-        if in_code_block:
+
+        opening = CODE_FENCE_OPEN_RE.match(line)
+        if opening:
+            fence = opening.group("fence")
             out.append(line)
             continue
+
+        stripped = line.strip()
         if not stripped:
             out.append("")
             continue
 
-        match_hash = re.match(r"^(#{1,6})\s*(.+?)\s*$", stripped)
+        # 缩进 4 个空格或 tab 的行属于缩进代码块，不是 ATX 标题（CommonMark），
+        # 因此只在最多 3 个空格缩进时识别 # 标题，块内以 # 开头的行原样保留。
+        match_hash = ATX_HEADING_RE.match(line)
         if match_hash:
-            hashes = match_hash.group(1)
-            title = match_hash.group(2).strip()
+            hashes = match_hash.group("hashes")
+            title = match_hash.group("title").strip()
             if out and out[-1] != "":
                 out.append("")
             out.append(f"{hashes} {title}")
