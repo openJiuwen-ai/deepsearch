@@ -405,8 +405,8 @@ class ResearchPlanReasoningNode(BasePlanReasoningNode):
         # 完成计划不会进入采集节点，历史证据和本轮可引用的素材需分别校验。
         background = session.get_global_state("section_context.sub_report_background_knowledge") or []
         has_evidence = bool(current_inputs["collected_doc_num"]) or Reporter.has_usable_background_knowledge(background)
-        if not has_evidence and current_inputs.get("has_materials"):
-            analysis = session.get_global_state("section_context.material_analysis")
+        if current_inputs.get("has_materials"):
+            analysis = restore_material_analysis(session.get_global_state("section_context.material_analysis"))
             evidence_ids = [
                 item["material_id"] for item in build_material_evidence_items(analysis) if item["material_id"]
             ]
@@ -416,8 +416,9 @@ class ResearchPlanReasoningNode(BasePlanReasoningNode):
                 current_inputs["material_coverage_sufficient"] = all(
                     mid in evidence_ids for mid in current_inputs["bound_material_ids"]
                 )
-            history_ids = _plan_material_ids(session.get_global_state("section_context.history_plans") or [])
-            has_evidence = any(mid in evidence_ids for mid in history_ids)
+            if not has_evidence:
+                history_ids = _plan_material_ids(session.get_global_state("section_context.history_plans") or [])
+                has_evidence = any(mid in evidence_ids for mid in history_ids)
         current_inputs["has_writing_evidence"] = has_evidence
         self.log_prefix = f"section_idx: {section_idx} | [{self.__class__.__name__}] "
         return current_inputs

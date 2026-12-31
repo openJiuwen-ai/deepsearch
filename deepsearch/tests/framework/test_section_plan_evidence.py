@@ -86,19 +86,50 @@ async def test_section_only_accepts_material_available_to_writer(section, source
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("existing", ["none", "documents", "background"])
 @pytest.mark.parametrize("summary, expected", [("   ", NodeId.INFO_COLLECTOR), ("用户访谈", NodeId.SUB_REPORTER)])
-async def test_material_first_requires_usable_content_to_skip_collection(section, summary, expected):
+async def test_material_first_requires_usable_content_to_skip_collection(section, summary, expected, existing):
     state, session, invoke = section
+    if existing == "documents":
+        state["section_context.collected_doc_num"] = 1
+        state["section_context.plan_executed_num"] = 1
+    elif existing == "background":
+        state["section_context.sub_report_background_knowledge"] = [{"content_summary": "已有研究结论"}]
     state["section_context.material_usage_mode"] = "required"
     state["section_context.material_bindings"] = [{"material_id": "M1", "claims_to_use": "购买动机"}]
     state["section_context.material_analysis"] = {
         "items": [{"material_id": "M1", "summary_kind": "summary", "summary": summary}],
         "relevance_map": [{"material_id": "M1", "relevance": "direct"}],
     }
+    node = nodes.ResearchPlanReasoningNode()
+    inputs = node._pre_handle({}, session, None)
+    assert inputs["evidence_material_ids"] == (["M1"] if summary.strip() else [])
+    assert inputs["has_writing_evidence"] == (existing != "none")
+    assert inputs["material_coverage_sufficient"] == bool(summary.strip())
+    assert ("material content unavailable" in inputs["section_material_coverage_text"]) == (not summary.strip())
     invoke.return_value = _response(False)
-    result = await nodes.ResearchPlanReasoningNode()._do_invoke({}, session, None)
+    result = await node._do_invoke({}, session, None)
 
     assert result["next_node"] == expected.value
+    assert bool(state["section_context.current_plan"].steps) == (expected == NodeId.INFO_COLLECTOR)
+
+
+@pytest.mark.asyncio
+async def test_collected_documents_allow_completion_with_unusable_bound_material(section):
+    state, session, invoke = section
+    state["section_context.collected_doc_num"] = 1
+    state["section_context.plan_executed_num"] = 1
+    state["section_context.material_bindings"] = [{"material_id": "M1"}]
+    state["section_context.material_analysis"] = {
+        "items": [{"material_id": "M1", "summary_kind": "summary", "summary": "   "}],
+    }
+    invoke.return_value = _response(True, ["M1"])
+    result = await nodes.ResearchPlanReasoningNode()._do_invoke({}, session, None)
+
+    assert result["next_node"] == NodeId.SUB_REPORTER.value
+    assert invoke.await_count == 1
+    assert state["section_context.current_plan"].use_material_ids == ["M1"]
+    assert not state["section_context.warning_infos"]
 
 
 @pytest.mark.asyncio
